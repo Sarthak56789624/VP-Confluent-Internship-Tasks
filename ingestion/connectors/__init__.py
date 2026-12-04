@@ -1,0 +1,2 @@
+"""Storage connector contracts."""
+

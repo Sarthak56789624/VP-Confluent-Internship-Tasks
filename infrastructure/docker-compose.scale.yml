@@ -1,0 +1,38 @@
+# Multi-server / horizontally scaled override for docker-compose.yml
+# Usage:
+#   docker compose -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.scale.yml up -d --scale worker=3
+#
+# For multi-host deployment:
+#   Host 1 (DB + Storage): runs `postgres` bound on private LAN IP + shared NFS/SMB resume volume.
+#   Host 2..N (Stateless API/Ingestion Workers): point DATABASE_URL to Host 1's Postgres IP and mount the same NFS/SMB resume folder.
+
+services:
+  backend:
+    environment:
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
+      FORCE_CPU: ${FORCE_CPU:-true}
+    deploy:
+      resources:
+        limits:
+          memory: ${BACKEND_MEMORY_LIMIT:-4G}
+
+  worker:
+    build:
+      context: ..
+      dockerfile: infrastructure/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-resume_user}:${POSTGRES_PASSWORD:-resume_password}@postgres:5432/${POSTGRES_DB:-resume_intelligence}
+      ALLOW_CLOUD_LLM: ${ALLOW_CLOUD_LLM:-false}
+      FORCE_CPU: ${FORCE_CPU:-true}
+      NETWORK_RESUME_DIRS: ${NETWORK_RESUME_DIRS:-/mnt/network_resumes}
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-change-me-in-production-before-lan-or-prod}
+    command: ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 2"]
+    volumes:
+      - ../data:/app/data
+      - ../logs:/app/logs
+      - ${NETWORK_RESUME_DIR_HOST:-../data/network_resumes}:/mnt/network_resumes:ro
+

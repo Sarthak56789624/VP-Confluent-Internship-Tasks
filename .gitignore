@@ -1,0 +1,30 @@
+# Secrets & credentials
+service_account.json
+*.json
+!package.json
+!package-lock.json
+!tsconfig*.json
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Generated cache, local DB & logs
+resume_cache*.json
+data/
+logs/
+*.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+

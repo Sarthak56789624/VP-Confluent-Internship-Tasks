@@ -1,0 +1,10 @@
+[project]
+name = "ai-resume-intelligence-agent"
+version = "0.1.0"
+description = "Cross-platform, hardware-adaptive AI Resume Intelligence Agent"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
