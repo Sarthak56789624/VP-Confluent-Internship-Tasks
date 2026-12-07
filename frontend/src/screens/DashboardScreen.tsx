@@ -118,7 +118,6 @@ export function DashboardScreen({
             <Card>
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Recent Audit Activity</h2>
-                <Button variant="ghost" onClick={() => onNavigate("audit")}>Audit log</Button>
               </div>
               {summary.recent_audits.length === 0 ? (
                 <EmptyState title="No activity logged" description="System actions will appear here automatically." />

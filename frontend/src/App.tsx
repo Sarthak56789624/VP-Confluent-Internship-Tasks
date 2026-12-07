@@ -5,15 +5,12 @@ import { ScreenId, Sidebar } from "./components/Sidebar";
 import { LoadingState } from "./components/ui";
 import {
   AIConfigurationScreen,
-  AuditLogScreen,
   SearchHistoryScreen,
-  SystemMonitorScreen,
   UsersManagementScreen,
 } from "./screens/AdminScreens";
 import {
   CandidateComparisonScreen,
   CandidateProfileScreen,
-  ResumePreviewScreen,
 } from "./screens/CandidateViews";
 import { DashboardScreen } from "./screens/DashboardScreen";
 import { LoginScreen } from "./screens/LoginScreen";
@@ -37,7 +34,6 @@ export default function App() {
   const [activeQuery, setActiveQuery] = useState("");
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
   const [selectedCandidateId, setSelectedCandidateId] = useState("");
-  const [selectedResumeId, setSelectedResumeId] = useState("");
   const [compareIds, setCompareIds] = useState<string[]>([]);
 
   useEffect(() => {
@@ -77,11 +73,6 @@ export default function App() {
   function openProfile(cid: string) {
     setSelectedCandidateId(cid);
     setScreen("profile");
-  }
-
-  function openPreview(rid: string) {
-    setSelectedResumeId(rid);
-    setScreen("preview");
   }
 
   return (
@@ -158,15 +149,11 @@ export default function App() {
               candidateId={selectedCandidateId}
               reviewerEmail={user.email}
               onSelectCandidate={setSelectedCandidateId}
-              onPreviewResume={openPreview}
             />
-          )}
-          {screen === "preview" && (
-            <ResumePreviewScreen resumeId={selectedResumeId} onSelectResume={setSelectedResumeId} />
           )}
           {screen === "compare" && <CandidateComparisonScreen candidateIds={compareIds} />}
           {screen === "repository" && (
-            <ResumeRepositoryScreen onPreviewResume={openPreview} onOpenCandidate={openProfile} />
+            <ResumeRepositoryScreen onOpenCandidate={openProfile} />
           )}
           {screen === "ingestion" && <IngestionMonitorScreen />}
           {screen === "history" && (
@@ -179,8 +166,6 @@ export default function App() {
           )}
           {screen === "ai-config" && <AIConfigurationScreen />}
           {screen === "users" && <UsersManagementScreen />}
-          {screen === "system" && <SystemMonitorScreen />}
-          {screen === "audit" && <AuditLogScreen />}
         </main>
       </div>
     </div>

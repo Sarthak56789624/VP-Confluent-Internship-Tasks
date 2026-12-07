@@ -105,6 +105,7 @@ def list_candidates(
         "items": [
             {
                 "id": row.id,
+                "resume_id": row.resume_id,
                 "full_name": row.full_name,
                 "total_full_time_months": row.total_full_time_months,
                 "total_full_time_years": row.total_full_time_years,
@@ -130,5 +131,5 @@ def get_candidate(
     row = db.get(CandidateProfileRecord, candidate_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
-    return {"id": row.id, "profile": json.loads(row.profile_json)}
+    return {"id": row.id, "resume_id": row.resume_id, "profile": json.loads(row.profile_json)}
 

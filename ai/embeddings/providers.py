@@ -4,7 +4,8 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from typing import Optional
+import threading
+from typing import Any, Optional
 
 from ai.device import resolve_execution_device, run_with_cpu_fallback
 from ai.embeddings.base import EmbeddingProvider
@@ -81,6 +82,11 @@ class HashingEmbeddingProvider(EmbeddingProvider):
         return validate_embedding_dimensions(vectors, self.dimension)
 
 
+_PROVIDER_LOCK = threading.Lock()
+_ST_MODEL_CACHE: dict[tuple[str, str], Any] = {}
+_PROVIDER_CACHE: dict[tuple[Any, ...], EmbeddingProvider] = {}
+
+
 class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
     """Sentence-Transformers provider with automatic GPU->CPU fallback and dimension validation."""
 
@@ -106,7 +112,13 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
         self._model = None
 
     def _load(self, device: str):
-        return self._cls(self.model_name, device=device)
+        cache_key = (self.model_name, device)
+        with _PROVIDER_LOCK:
+            cached = _ST_MODEL_CACHE.get(cache_key)
+            if cached is None:
+                cached = self._cls(self.model_name, device=device)
+                _ST_MODEL_CACHE[cache_key] = cached
+            return cached
 
     def embed_texts(self, texts: list[str], *, batch_size: int = 8) -> list[list[float]]:
         if not texts:
@@ -128,12 +140,26 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
 
 
 def build_embedding_provider(settings: Optional[Settings] = None) -> EmbeddingProvider:
-    """Resolve the configured embedding provider with safe CPU fallback."""
+    """Resolve and cache the configured embedding provider with safe CPU fallback."""
     cfg = settings or get_settings()
     choice = cfg.embedding_provider
+    cache_key = (
+        choice,
+        cfg.embedding_model,
+        cfg.embedding_model_version,
+        cfg.embedding_dimension,
+        cfg.allow_gpu,
+        cfg.force_cpu,
+    )
+    with _PROVIDER_LOCK:
+        cached = _PROVIDER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    provider: Optional[EmbeddingProvider] = None
     if choice in ("auto", "sentence_transformers"):
         try:
-            return SentenceTransformerEmbeddingProvider(
+            provider = SentenceTransformerEmbeddingProvider(
                 model_name=cfg.embedding_model,
                 model_version=cfg.embedding_model_version,
                 expected_dimension=cfg.embedding_dimension,
@@ -145,9 +171,14 @@ def build_embedding_provider(settings: Optional[Settings] = None) -> EmbeddingPr
                 raise
             logger.info("sentence-transformers unavailable; using CPU HashingEmbeddingProvider.")
 
-    return HashingEmbeddingProvider(
-        model_name=cfg.embedding_model if cfg.embedding_provider == "hashing" else f"hash:{cfg.embedding_model}",
-        model_version=cfg.embedding_model_version,
-        dimension=cfg.embedding_dimension,
-    )
+    if provider is None:
+        provider = HashingEmbeddingProvider(
+            model_name=cfg.embedding_model if cfg.embedding_provider == "hashing" else f"hash:{cfg.embedding_model}",
+            model_version=cfg.embedding_model_version,
+            dimension=cfg.embedding_dimension,
+        )
+
+    with _PROVIDER_LOCK:
+        _PROVIDER_CACHE[cache_key] = provider
+    return provider
 

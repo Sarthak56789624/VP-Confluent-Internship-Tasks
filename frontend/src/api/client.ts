@@ -145,14 +145,6 @@ export const api = {
   getAIConfig: () => apiFetch<Record<string, any>>("/api/v1/system/ai-config"),
   updateAIConfig: (payload: Record<string, any>) =>
     apiFetch<Record<string, any>>("/api/v1/system/ai-config", { method: "PUT", body: JSON.stringify(payload) }),
-  auditLogs: (params: { action?: string; actor?: string; limit?: number; offset?: number } = {}) => {
-    const qs = new URLSearchParams();
-    if (params.action) qs.set("action", params.action);
-    if (params.actor) qs.set("actor", params.actor);
-    qs.set("limit", String(params.limit ?? 50));
-    qs.set("offset", String(params.offset ?? 0));
-    return apiFetch<{ total: number; items: Array<any> }>(`/api/v1/audit-logs?${qs.toString()}`);
-  },
 
   // Sources, Resumes & Ingestion
   listSources: () => apiFetch<{ items: Array<any> }>("/api/v1/sources"),
@@ -166,7 +158,6 @@ export const api = {
   },
   deleteResume: (resumeId: string) =>
     apiFetch<{ deleted: boolean; resume_id: string }>(`/api/v1/resumes/${resumeId}`, { method: "DELETE" }),
-  previewResume: (resumeId: string) => apiFetch<any>(`/api/v1/resumes/${resumeId}/preview`),
   uploadResume: (payload: { file_name: string; content_base64: string; source_name?: string }) =>
     apiFetch<any>("/api/v1/resumes/upload", { method: "POST", body: JSON.stringify(payload) }),
   reextractAllResumes: () =>

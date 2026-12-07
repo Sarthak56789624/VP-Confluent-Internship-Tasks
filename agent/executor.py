@@ -1,6 +1,7 @@
 """Deterministic safe search specification compiler, evaluator, and evidence explainer."""
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import json
 import re
 from typing import Optional
@@ -31,6 +32,7 @@ class EvidenceCitation(BaseModel):
 
 class CandidateMatchResult(BaseModel):
     candidate_id: str
+    resume_id: Optional[str] = None
     full_name: Optional[str] = None
     total_full_time_years: float = 0.0
     score: float = 0.0
@@ -48,6 +50,8 @@ class ReasoningResponse(BaseModel):
     specification: SearchSpecification
     needs_clarification: bool = False
     clarification_questions: list[str] = Field(default_factory=list)
+    corrected_query: Optional[str] = None
+    spelling_suggestions: list[dict] = Field(default_factory=list)
     matches: list[CandidateMatchResult] = Field(default_factory=list)
     comparison: list[dict] = Field(default_factory=list)
     provider_used: str = "deterministic"
@@ -117,7 +121,36 @@ def _contains_term(corpus_lower: str, term: str) -> bool:
             aliases.append(t[:-1])
         else:
             aliases.append(t + "s")
-    return any(bool(re.search(rf"(?<!\w){re.escape(a)}(?!\w)", corpus_lower)) for a in aliases)
+    if any(bool(re.search(rf"(?<!\w){re.escape(a)}(?!\w)", corpus_lower)) for a in aliases):
+        return True
+    # Bounded fuzzy word match for single-token human typos (e.g. "businees", "anaylst", "jvaa", "shrwan")
+    if " " not in t and len(t) >= 4:
+        min_ratio = 0.80 if len(t) >= 5 else 0.78
+        for word in set(re.findall(r"[a-z0-9+#.-]{3,}", corpus_lower)):
+            if abs(len(word) - len(t)) <= 2 and SequenceMatcher(None, t, word).ratio() >= min_ratio:
+                return True
+    return False
+
+
+def _contains_term_or_related(
+    corpus_lower: str,
+    term: str,
+    related_map: Optional[dict[str, list[str]]] = None,
+) -> tuple[bool, Optional[str]]:
+    """Return (matched, matched_variant) checking the term first and then detected related words."""
+    if _contains_term(corpus_lower, term):
+        return True, term
+    if not related_map:
+        return False, None
+    key = term.strip().lower()
+    variants = list(related_map.get(key, []))
+    # Also check prefix/singular variants if key is inflected
+    if not variants and key.endswith("s") and len(key) >= 4:
+        variants = list(related_map.get(key[:-1], []))
+    for alt in variants:
+        if alt and alt.lower() != key and _contains_term(corpus_lower, alt):
+            return True, alt
+    return False, None
 
 
 def evaluate_boolean_node(node: BooleanNode, corpus_lower: str) -> bool:
@@ -217,8 +250,8 @@ class DeterministicQueryExecutor:
         self.embedding_provider = embedding_provider
         self.retriever = RAGRetriever(db, embedding_provider)
 
-    def _prefilter_candidates(self, spec: SearchSpecification, *, batch_size: int = 100):
-        """Yield candidate ORM records matching safe parameterized SQL bounds in batches."""
+    def _prefilter_candidate_batches(self, spec: SearchSpecification, *, batch_size: int = 100):
+        """Yield batches of candidate ORM records matching safe parameterized SQL bounds."""
         stmt = select(CandidateProfileRecord).order_by(CandidateProfileRecord.total_full_time_years.desc())
         exp_rng = spec.mandatory.experience_range
         if exp_rng is not None:
@@ -232,11 +265,35 @@ class DeterministicQueryExecutor:
             rows = self.db.execute(stmt.offset(offset).limit(batch_size)).scalars().all()
             if not rows:
                 break
-            for row in rows:
-                yield row
+            yield rows
             if len(rows) < batch_size:
                 break
             offset += len(rows)
+
+    def _prefilter_candidates(self, spec: SearchSpecification, *, batch_size: int = 100):
+        """Yield candidate ORM records matching safe parameterized SQL bounds in batches."""
+        for rows in self._prefilter_candidate_batches(spec, batch_size=batch_size):
+            for row in rows:
+                yield row
+
+    def _chunks_for_batch(self, candidate_ids: list[str]) -> dict[str, list[str]]:
+        """Batch-load up to 20 chunk texts per candidate without N+1 queries."""
+        by_cand: dict[str, list[str]] = {}
+        if not candidate_ids:
+            return by_cand
+        rows = (
+            self.db.execute(
+                select(ResumeChunkRecord.candidate_id, ResumeChunkRecord.content)
+                .where(ResumeChunkRecord.candidate_id.in_(candidate_ids))
+                .order_by(ResumeChunkRecord.candidate_id, ResumeChunkRecord.chunk_index)
+            )
+            .all()
+        )
+        for cid, content in rows:
+            lst = by_cand.setdefault(cid, [])
+            if len(lst) < 20:
+                lst.append(content)
+        return by_cand
 
     def _candidate_chunks(self, candidate_id: str, query: str) -> tuple[list[str], dict[str, tuple[int, str, str]]]:
         """Retrieve relevant chunks for a candidate (bounded)."""
@@ -253,6 +310,13 @@ class DeterministicQueryExecutor:
         texts = [r.content for r in rows]
         meta_map = {r.id: (r.page_number, r.section, r.content) for r in rows}
         return texts, meta_map
+
+    def _iter_prefiltered_with_chunks(self, spec: SearchSpecification, *, batch_size: int = 100):
+        """Yield (candidate_row, chunk_texts) while batch-loading chunks to avoid N+1 SQL queries."""
+        for batch_rows in self._prefilter_candidate_batches(spec, batch_size=batch_size):
+            chunks_by_cand = self._chunks_for_batch([r.id for r in batch_rows])
+            for row in batch_rows:
+                yield row, chunks_by_cand.get(row.id, [])
 
     def execute_search(self, spec: SearchSpecification, *, limit: int = 20) -> list[CandidateMatchResult]:
         """Evaluate SearchSpecification deterministically with RAG semantic evidence."""
@@ -279,9 +343,9 @@ class DeterministicQueryExecutor:
                 )
 
         matches: list[CandidateMatchResult] = []
-        for row in self._prefilter_candidates(spec):
+        soft_matches: list[tuple[int, float, CandidateMatchResult]] = []
+        for row, chunk_texts in self._iter_prefiltered_with_chunks(spec):
             profile = CandidateProfile.model_validate(json.loads(row.profile_json))
-            chunk_texts, _ = self._candidate_chunks(row.id, spec.semantic_query)
             corpus = _candidate_search_corpus(profile, chunk_texts)
 
             # 1. Evaluate Exclusions (NOT)
@@ -332,10 +396,16 @@ class DeterministicQueryExecutor:
                     passed_mandatory = False
 
             for req_sk in spec.mandatory.skills:
-                if _contains_term(corpus, req_sk):
-                    matched_mandatory.append(f"Skill: {req_sk}")
+                ok_sk, matched_sk = _contains_term_or_related(corpus, req_sk, spec.related_terms)
+                if ok_sk:
+                    label = (
+                        f"Skill: {req_sk} (related: {matched_sk})"
+                        if matched_sk and matched_sk.lower() != req_sk.lower()
+                        else f"Skill: {req_sk}"
+                    )
+                    matched_mandatory.append(label)
                     for sk in profile.skills:
-                        if sk.name.lower() == req_sk.lower() and sk.evidence:
+                        if sk.name.lower() in {req_sk.lower(), (matched_sk or "").lower()} and sk.evidence:
                             ev = sk.evidence[0]
                             evidence.append(
                                 EvidenceCitation(
@@ -349,14 +419,26 @@ class DeterministicQueryExecutor:
                     passed_mandatory = False
 
             for req_ind in spec.mandatory.industries:
-                if _contains_term(corpus, req_ind):
-                    matched_mandatory.append(f"Industry: {req_ind}")
+                ok_ind, matched_ind = _contains_term_or_related(corpus, req_ind, spec.related_terms)
+                if ok_ind:
+                    label = (
+                        f"Industry: {req_ind} (related: {matched_ind})"
+                        if matched_ind and matched_ind.lower() != req_ind.lower()
+                        else f"Industry: {req_ind}"
+                    )
+                    matched_mandatory.append(label)
                 else:
                     passed_mandatory = False
 
             for req_cert in spec.mandatory.certifications:
-                if _contains_term(corpus, req_cert):
-                    matched_mandatory.append(f"Certification: {req_cert}")
+                ok_cert, matched_cert = _contains_term_or_related(corpus, req_cert, spec.related_terms)
+                if ok_cert:
+                    label = (
+                        f"Certification: {req_cert} (related: {matched_cert})"
+                        if matched_cert and matched_cert.lower() != req_cert.lower()
+                        else f"Certification: {req_cert}"
+                    )
+                    matched_mandatory.append(label)
                 else:
                     passed_mandatory = False
 
@@ -411,7 +493,18 @@ class DeterministicQueryExecutor:
                 "resumes", "reume", "cv", "cvs", "profile", "profiles", "skill", "skills",
                 "experience", "experiences", "work", "worked", "working", "any", "give",
                 "list", "between", "years", "year", "yrs", "yr", "detail", "details",
-                "info", "information", "knows", "know", "person", "people",
+                "info", "information", "knows", "know", "person", "people", "want", "need",
+                "please", "pls", "plz", "kindly", "looking", "look", "provide", "send", "get",
+                "of", "in", "on", "at", "to", "from", "by", "as", "is", "am", "was", "were",
+                "be", "been", "being", "do", "does", "did", "can", "could", "would", "should",
+                "will", "may", "might", "must", "shall", "an", "if", "so", "but", "not",
+                "my", "your", "our", "their", "his", "her", "this", "that", "these", "those",
+                "you", "we", "they", "share", "fetch", "bring", "check", "search", "see",
+                "open", "view", "display", "select", "pick", "recommend", "suggest",
+                "pdf", "pdfs", "file", "files", "document", "documents", "name", "named",
+                "called", "role", "roles", "job", "jobs", "position", "positions",
+                "suitable", "appropriate", "matching", "match", "mistake", "spelling",
+                "error", "word", "words", "related",
             }
             norm_sem_query = re.sub(r"'s\b", "", spec.semantic_query.lower())
             free_tokens = [
@@ -420,18 +513,22 @@ class DeterministicQueryExecutor:
                 if t not in stop_words and not t.isdigit()
             ]
             matched_free_tokens: list[str] = []
+            soft_candidate = False
+            rag_hit_score = rag_scores_by_cand.get(row.id, 0.0)
             if not has_structured_mandatory and free_tokens and not is_browse_all:
-                matched_free_tokens = [t for t in free_tokens if _contains_term(corpus, t)]
-                rag_hit_score = rag_scores_by_cand.get(row.id, 0.0)
-                # Require matching ALL core free tokens (when <= 2 tokens) or at least majority when >= 3 tokens;
-                # never let low-score hash-vector noise pull in unrelated candidates.
+                for tok in free_tokens:
+                    ok_tok, matched_alt = _contains_term_or_related(corpus, tok, spec.related_terms)
+                    if ok_tok:
+                        matched_free_tokens.append(matched_alt or tok)
                 min_required = len(free_tokens) if len(free_tokens) <= 2 else max(2, (len(free_tokens) + 1) // 2)
                 if len(matched_free_tokens) < min_required and rag_hit_score < 0.35:
                     passed_mandatory = False
+                    if matched_free_tokens or rag_hit_score >= 0.25:
+                        soft_candidate = True
                 elif matched_free_tokens:
                     matched_mandatory.append("Matched: " + ", ".join(matched_free_tokens[:5]))
 
-            if not passed_mandatory:
+            if not passed_mandatory and not soft_candidate:
                 continue
 
             # 3. Evaluate Preferred & Optional Criteria
@@ -478,9 +575,38 @@ class DeterministicQueryExecutor:
             if not explanation_parts and evidence:
                 explanation_parts.append(f"Matched profile & resume text ({len(evidence)} evidence item(s))")
 
+            if soft_candidate and not passed_mandatory:
+                soft_labels = list(matched_free_tokens)
+                soft_expl = (
+                    "Related match: " + ", ".join(soft_labels[:5])
+                    if soft_labels
+                    else f"Semantic relevance match ({len(evidence)} evidence item(s))"
+                )
+                soft_matches.append(
+                    (
+                        len(matched_free_tokens),
+                        rag_hit_score,
+                        CandidateMatchResult(
+                            candidate_id=row.id,
+                            resume_id=row.resume_id,
+                            full_name=row.full_name,
+                            total_full_time_years=row.total_full_time_years,
+                            score=round(score, 4),
+                            matched_mandatory=[soft_expl],
+                            matched_preferred=matched_pref,
+                            missing_preferred=missing_pref,
+                            uncertain_flags=uncertain_flags,
+                            evidence=evidence,
+                            explanation=soft_expl,
+                        ),
+                    )
+                )
+                continue
+
             matches.append(
                 CandidateMatchResult(
                     candidate_id=row.id,
+                    resume_id=row.resume_id,
                     full_name=row.full_name,
                     total_full_time_years=row.total_full_time_years,
                     score=round(score, 4),
@@ -493,22 +619,54 @@ class DeterministicQueryExecutor:
                 )
             )
 
+        if not matches and soft_matches:
+            soft_matches.sort(
+                key=lambda item: (item[0], item[1], item[2].score, item[2].total_full_time_years),
+                reverse=True,
+            )
+            return [item[2] for item in soft_matches[:limit]]
+
         matches.sort(key=lambda m: (m.score, m.total_full_time_years), reverse=True)
         return matches[:limit]
 
+    def _resolve_candidate_by_ref(self, target_ref: str) -> Optional[CandidateProfileRecord]:
+        row = self.db.get(CandidateProfileRecord, target_ref)
+        if row is not None:
+            return row
+        q_low = target_ref.strip().lower()
+        if not q_low:
+            return None
+        row = (
+            self.db.execute(
+                select(CandidateProfileRecord)
+                .where(func.lower(CandidateProfileRecord.full_name).like(f"%{q_low}%"))
+                .limit(1)
+            )
+            .scalars()
+            .first()
+        )
+        if row is not None:
+            return row
+        best_id: Optional[str] = None
+        best_ratio = 0.0
+        for cand_id, cand_name in self.db.execute(
+            select(CandidateProfileRecord.id, CandidateProfileRecord.full_name)
+        ).all():
+            name_low = (cand_name or "").strip().lower()
+            if not name_low:
+                continue
+            r = max(
+                SequenceMatcher(None, q_low, name_low).ratio(),
+                *(SequenceMatcher(None, q_low, part).ratio() for part in name_low.split() if len(part) >= 3),
+            )
+            if r > best_ratio:
+                best_ratio = r
+                best_id = cand_id
+        return self.db.get(CandidateProfileRecord, best_id) if (best_id and best_ratio >= 0.72) else None
+
     def execute_similar(self, target_ref: str, *, limit: int = 5) -> tuple[list[CandidateMatchResult], Optional[str]]:
         """Find candidates similar to a selected person using RAG semantic similarity."""
-        target = self.db.get(CandidateProfileRecord, target_ref)
-        if target is None:
-            target = (
-                self.db.execute(
-                    select(CandidateProfileRecord)
-                    .where(func.lower(CandidateProfileRecord.full_name).like(f"%{target_ref.strip().lower()}%"))
-                    .limit(1)
-                )
-                .scalars()
-                .first()
-            )
+        target = self._resolve_candidate_by_ref(target_ref)
         if target is None:
             return [], f"Could not find candidate matching '{target_ref}'."
 
@@ -536,6 +694,7 @@ class DeterministicQueryExecutor:
                 shared = sorted(target_skills & {s.name.lower() for s in cand_prof.skills})
                 by_cand[item.candidate_id] = CandidateMatchResult(
                     candidate_id=item.candidate_id,
+                    resume_id=row.resume_id,
                     full_name=item.full_name,
                     total_full_time_years=item.total_full_time_years,
                     score=round(item.semantic_score, 4),
@@ -561,17 +720,7 @@ class DeterministicQueryExecutor:
         comparisons: list[dict] = []
         seen_ids: set[str] = set()
         for ref in candidate_ids[:5]:
-            row = self.db.get(CandidateProfileRecord, ref)
-            if row is None and ref.strip():
-                row = (
-                    self.db.execute(
-                        select(CandidateProfileRecord)
-                        .where(func.lower(CandidateProfileRecord.full_name).like(f"%{ref.strip().lower()}%"))
-                        .limit(1)
-                    )
-                    .scalars()
-                    .first()
-                )
+            row = self._resolve_candidate_by_ref(ref)
             if row is None or row.id in seen_ids:
                 continue
             seen_ids.add(row.id)

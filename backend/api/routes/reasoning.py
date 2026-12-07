@@ -282,7 +282,13 @@ def get_conversation(
         "last_candidates": json.loads(conv.last_candidates_json),
         "pending_confirmation": json.loads(conv.pending_action_json) if conv.pending_action_json else None,
         "messages": [
-            {"id": m.id, "role": m.role, "content": m.content, "created_at": m.created_at.isoformat()}
+            {
+                "id": m.id,
+                "role": m.role,
+                "content": m.content,
+                "data": json.loads(m.response_json) if m.response_json else None,
+                "created_at": m.created_at.isoformat(),
+            }
             for m in msgs
         ],
     }

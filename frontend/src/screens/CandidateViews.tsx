@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { FileText, UserCheck } from "lucide-react";
+import { UserCheck } from "lucide-react";
 import { api } from "../api/client";
 import { Badge, Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader } from "../components/ui";
 
@@ -7,12 +7,10 @@ export function CandidateProfileScreen({
   candidateId,
   reviewerEmail,
   onSelectCandidate,
-  onPreviewResume,
 }: {
   candidateId: string;
   reviewerEmail: string;
   onSelectCandidate: (id: string) => void;
-  onPreviewResume: (resumeId: string) => void;
 }) {
   const [candidates, setCandidates] = useState<any[]>([]);
   const [detail, setDetail] = useState<any>(null);
@@ -317,97 +315,8 @@ export function CandidateProfileScreen({
                   <div className="text-slate-500">No missing or uncertain flags.</div>
                 )}
               </div>
-              {candidates.find((c) => c.id === candidateId)?.resume_id && (
-                <Button
-                  variant="secondary"
-                  className="mt-3 w-full"
-                  onClick={() => onPreviewResume(candidates.find((c) => c.id === candidateId).resume_id)}
-                >
-                  <FileText className="h-4 w-4" /> Open Resume Preview
-                </Button>
-              )}
             </Card>
           </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function ResumePreviewScreen({
-  resumeId,
-  onSelectResume,
-}: {
-  resumeId: string;
-  onSelectResume: (id: string) => void;
-}) {
-  const [resumes, setResumes] = useState<any[]>([]);
-  const [preview, setPreview] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    api.listResumes().then((r) => {
-      setResumes(r.items);
-      if (!resumeId && r.items[0]?.id) {
-        onSelectResume(r.items[0].id);
-      }
-    }).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!resumeId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError("");
-    api
-      .previewResume(resumeId)
-      .then(setPreview)
-      .catch((err: Error) => setError(err.message))
-      .finally(() => setLoading(false));
-  }, [resumeId]);
-
-  return (
-    <div className="space-y-6">
-      <PageHeader
-        title="Resume Preview"
-        subtitle="Inspect extracted page-by-page text and indexed RAG chunks."
-        actions={
-          resumes.length > 0 && (
-            <select
-              aria-label="Select resume"
-              value={resumeId}
-              onChange={(e) => onSelectResume(e.target.value)}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-            >
-              {resumes.map((r) => (
-                <option key={r.id} value={r.id}>{r.file_name}</option>
-              ))}
-            </select>
-          )
-        }
-      />
-      {error && <ErrorBanner message={error} />}
-      {loading ? (
-        <LoadingState message="Loading resume preview..." />
-      ) : !preview ? (
-        <EmptyState title="No resume selected" description="Upload or ingest a resume in Resume Repository." />
-      ) : (
-        <div className="space-y-4">
-          <Card>
-            <div className="text-sm font-semibold">{preview.resume.file_name}</div>
-            <div className="text-xs text-slate-500">
-              MIME: {preview.resume.mime_type} • SHA-256: {preview.resume.file_hash}
-            </div>
-          </Card>
-          {(preview.pages || []).map((p: any) => (
-            <Card key={p.page_number}>
-              <div className="mb-2 text-xs font-semibold uppercase text-indigo-600">Page {p.page_number}</div>
-              <pre className="whitespace-pre-wrap font-sans text-sm text-slate-700 dark:text-slate-300">{p.text}</pre>
-            </Card>
-          ))}
         </div>
       )}
     </div>

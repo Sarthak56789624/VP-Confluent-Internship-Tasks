@@ -371,7 +371,10 @@ def test_conversational_follow_up_and_compare_api(tmp_path, monkeypatch):
 
         conv_resp = client.get(f"/api/v1/agent/conversations/{conv_id}", headers=headers)
         assert conv_resp.status_code == 200
-        assert len(conv_resp.json()["messages"]) == 6
+        msgs_out = conv_resp.json()["messages"]
+        assert len(msgs_out) == 6
+        assert msgs_out[1]["data"] is not None
+        assert len(msgs_out[1]["data"]["matches"]) == 3
 
     get_settings.cache_clear()
 

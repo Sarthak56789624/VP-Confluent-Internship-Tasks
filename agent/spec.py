@@ -113,6 +113,7 @@ class SearchSpecification(BaseModel):
     similar_to: Optional[str] = None
     compare_targets: list[str] = Field(default_factory=list)
     semantic_query: str = ""
+    related_terms: dict[str, list[str]] = Field(default_factory=dict)
     needs_clarification: bool = False
     clarification_questions: list[str] = Field(default_factory=list)
     ambiguity_reasons: list[str] = Field(default_factory=list)

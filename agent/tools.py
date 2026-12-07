@@ -16,6 +16,7 @@ from agent.executor import (
     DeterministicQueryExecutor,
     _candidate_search_corpus,
     _contains_term,
+    _contains_term_or_related,
     _has_strong_ai_ml_projects,
 )
 from agent.spec import ExperienceRange, MandatoryCriteria, SearchSpecification
@@ -96,16 +97,24 @@ class RecruitmentToolkit:
         if exclude_internships:
             stmt = stmt.where(CandidateProfileRecord.total_full_time_months > 0)
 
-        rows = self.db.execute(stmt.limit(200)).scalars().all()
-        items = [
-            {
-                "candidate_id": r.id,
-                "full_name": r.full_name,
-                "total_full_time_years": r.total_full_time_years,
-                "total_full_time_months": r.total_full_time_months,
-            }
-            for r in rows
-        ]
+        items: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            rows = self.db.execute(stmt.offset(offset).limit(250)).scalars().all()
+            if not rows:
+                break
+            for r in rows:
+                items.append(
+                    {
+                        "candidate_id": r.id,
+                        "full_name": r.full_name,
+                        "total_full_time_years": r.total_full_time_years,
+                        "total_full_time_months": r.total_full_time_months,
+                    }
+                )
+            if len(rows) < 250:
+                break
+            offset += len(rows)
         return {
             "candidate_ids": [i["candidate_id"] for i in items],
             "candidates": items,
@@ -120,6 +129,7 @@ class RecruitmentToolkit:
         competency_type: Optional[str] = None,
         match_all: bool = True,
         candidate_ids: Optional[list[str]] = None,
+        related_terms: Optional[dict[str, list[str]]] = None,
     ) -> dict[str, Any]:
         if candidate_ids is not None and not candidate_ids:
             return {"candidate_ids": [], "matches": {}, "count": 0}
@@ -127,41 +137,61 @@ class RecruitmentToolkit:
         stmt = select(CandidateProfileRecord)
         if candidate_ids is not None:
             stmt = stmt.where(CandidateProfileRecord.id.in_(candidate_ids))
-        rows = self.db.execute(stmt.limit(200)).scalars().all()
 
         matched_ids: list[str] = []
         skill_details: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            sk_rows = (
+        offset = 0
+        while True:
+            rows = self.db.execute(stmt.offset(offset).limit(250)).scalars().all()
+            if not rows:
+                break
+            batch_ids = [r.id for r in rows]
+            all_sk_rows = (
                 self.db.execute(
-                    select(CandidateSkillRecord).where(CandidateSkillRecord.candidate_id == r.id)
+                    select(CandidateSkillRecord).where(CandidateSkillRecord.candidate_id.in_(batch_ids))
                 )
                 .scalars()
                 .all()
             )
-            prof = CandidateProfile.model_validate(json.loads(r.profile_json))
-            corpus = _candidate_search_corpus(prof, [])
+            sk_by_cand: dict[str, list[CandidateSkillRecord]] = {}
+            for sr in all_sk_rows:
+                sk_by_cand.setdefault(sr.candidate_id, []).append(sr)
 
-            hit_list: list[dict[str, Any]] = []
-            missing = False
-            for target in skills:
-                t_norm = target.strip().lower()
-                db_hits = [
-                    sr
-                    for sr in sk_rows
-                    if sr.normalized_name == t_norm
-                    and (competency_type is None or sr.competency_type == competency_type)
-                ]
-                if db_hits:
-                    hit_list.append({"skill": target, "competency_type": db_hits[0].competency_type})
-                elif competency_type is None and _contains_term(corpus, t_norm):
-                    hit_list.append({"skill": target, "competency_type": "text_mention"})
-                else:
-                    missing = True
+            for r in rows:
+                sk_rows = sk_by_cand.get(r.id, [])
+                corpus: Optional[str] = None
 
-            if (match_all and not missing and skills) or (not match_all and hit_list):
-                matched_ids.append(r.id)
-                skill_details[r.id] = hit_list
+                hit_list: list[dict[str, Any]] = []
+                missing = False
+                for target in skills:
+                    t_norm = target.strip().lower()
+                    alts = [t_norm, *(w.lower() for w in (related_terms or {}).get(t_norm, []))]
+                    db_hits = [
+                        sr
+                        for sr in sk_rows
+                        if sr.normalized_name in alts
+                        and (competency_type is None or sr.competency_type == competency_type)
+                    ]
+                    if db_hits:
+                        hit_list.append({"skill": target, "competency_type": db_hits[0].competency_type})
+                    elif competency_type is None:
+                        if corpus is None:
+                            prof = CandidateProfile.model_validate(json.loads(r.profile_json))
+                            corpus = _candidate_search_corpus(prof, [])
+                        if _contains_term_or_related(corpus, t_norm, related_terms)[0]:
+                            hit_list.append({"skill": target, "competency_type": "text_mention"})
+                        else:
+                            missing = True
+                    else:
+                        missing = True
+
+                if (match_all and not missing and skills) or (not match_all and hit_list):
+                    matched_ids.append(r.id)
+                    skill_details[r.id] = hit_list
+
+            if len(rows) < 250:
+                break
+            offset += len(rows)
 
         return {"candidate_ids": matched_ids, "matches": skill_details, "count": len(matched_ids)}
 
@@ -171,6 +201,7 @@ class RecruitmentToolkit:
         *,
         industries: list[str],
         candidate_ids: Optional[list[str]] = None,
+        related_terms: Optional[dict[str, list[str]]] = None,
     ) -> dict[str, Any]:
         if candidate_ids is not None and not candidate_ids:
             return {"candidate_ids": [], "industries_by_candidate": {}, "count": 0}
@@ -178,31 +209,52 @@ class RecruitmentToolkit:
         stmt = select(CandidateProfileRecord)
         if candidate_ids is not None:
             stmt = stmt.where(CandidateProfileRecord.id.in_(candidate_ids))
-        rows = self.db.execute(stmt.limit(200)).scalars().all()
 
         matched_ids: list[str] = []
         by_cand: dict[str, list[str]] = {}
-        for r in rows:
-            exp_rows = (
+        offset = 0
+        while True:
+            rows = self.db.execute(stmt.offset(offset).limit(250)).scalars().all()
+            if not rows:
+                break
+            batch_ids = [r.id for r in rows]
+            all_exp_rows = (
                 self.db.execute(
-                    select(CandidateExperienceRecord).where(CandidateExperienceRecord.candidate_id == r.id)
+                    select(CandidateExperienceRecord).where(CandidateExperienceRecord.candidate_id.in_(batch_ids))
                 )
                 .scalars()
                 .all()
             )
-            prof = CandidateProfile.model_validate(json.loads(r.profile_json))
-            corpus = _candidate_search_corpus(prof, [])
-            exp_inds = {e.industry.strip().lower() for e in exp_rows if e.industry}
-            prof_inds = {i.value.strip().lower() for i in prof.industries}
+            exp_by_cand: dict[str, list[CandidateExperienceRecord]] = {}
+            for er in all_exp_rows:
+                exp_by_cand.setdefault(er.candidate_id, []).append(er)
 
-            found: list[str] = []
-            for ind in industries:
-                ind_l = ind.strip().lower()
-                if ind_l in exp_inds or ind_l in prof_inds or _contains_term(corpus, ind_l):
-                    found.append(ind)
-            if len(found) == len(industries) and industries:
-                matched_ids.append(r.id)
-                by_cand[r.id] = found
+            for r in rows:
+                exp_rows = exp_by_cand.get(r.id, [])
+                exp_inds = {e.industry.strip().lower() for e in exp_rows if e.industry}
+                prof_inds: Optional[set[str]] = None
+                corpus: Optional[str] = None
+
+                found: list[str] = []
+                for ind in industries:
+                    ind_l = ind.strip().lower()
+                    if ind_l in exp_inds:
+                        found.append(ind)
+                        continue
+                    if prof_inds is None:
+                        prof = CandidateProfile.model_validate(json.loads(r.profile_json))
+                        prof_inds = {i.value.strip().lower() for i in prof.industries}
+                        corpus = _candidate_search_corpus(prof, [])
+                    assert corpus is not None
+                    if ind_l in prof_inds or _contains_term_or_related(corpus, ind_l, related_terms)[0]:
+                        found.append(ind)
+                if len(found) == len(industries) and industries:
+                    matched_ids.append(r.id)
+                    by_cand[r.id] = found
+
+            if len(rows) < 250:
+                break
+            offset += len(rows)
 
         return {"candidate_ids": matched_ids, "industries_by_candidate": by_cand, "count": len(matched_ids)}
 
@@ -220,7 +272,6 @@ class RecruitmentToolkit:
         stmt = select(CandidateProfileRecord)
         if candidate_ids is not None:
             stmt = stmt.where(CandidateProfileRecord.id.in_(candidate_ids))
-        rows = self.db.execute(stmt.limit(200)).scalars().all()
 
         rag_hits = (
             self.retriever.search(query, mode="hybrid", filters=SearchFilters(section="projects"), limit=30)
@@ -231,34 +282,50 @@ class RecruitmentToolkit:
 
         matched_ids: list[str] = []
         proj_map: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            prof = CandidateProfile.model_validate(json.loads(r.profile_json))
-            if require_ai_ml:
-                ok_ai, cites = _has_strong_ai_ml_projects(prof)
-                if ok_ai:
-                    matched_ids.append(r.id)
-                    proj_map[r.id] = [{"quote": c.quote, "page_number": c.page_number} for c in cites]
-                continue
-
-            proj_rows = (
-                self.db.execute(
-                    select(CandidateProjectRecord).where(CandidateProjectRecord.candidate_id == r.id)
-                )
-                .scalars()
-                .all()
-            )
-            matching_projs: list[dict[str, Any]] = []
-            for p in proj_rows:
-                blob = " ".join([p.name, p.description or "", p.technologies_json]).lower()
-                if not query.strip() or any(
-                    _contains_term(blob, tok) for tok in query.lower().split() if len(tok) >= 2
-                ):
-                    matching_projs.append(
-                        {"name": p.name, "description": p.description, "page_number": p.page_number}
+        offset = 0
+        while True:
+            rows = self.db.execute(stmt.offset(offset).limit(250)).scalars().all()
+            if not rows:
+                break
+            proj_by_cand: dict[str, list[CandidateProjectRecord]] = {}
+            if not require_ai_ml:
+                batch_ids = [r.id for r in rows]
+                all_proj_rows = (
+                    self.db.execute(
+                        select(CandidateProjectRecord).where(CandidateProjectRecord.candidate_id.in_(batch_ids))
                     )
-            if matching_projs or r.id in rag_cand_ids:
-                matched_ids.append(r.id)
-                proj_map[r.id] = matching_projs
+                    .scalars()
+                    .all()
+                )
+                for pr in all_proj_rows:
+                    proj_by_cand.setdefault(pr.candidate_id, []).append(pr)
+
+            for r in rows:
+                if require_ai_ml:
+                    prof = CandidateProfile.model_validate(json.loads(r.profile_json))
+                    ok_ai, cites = _has_strong_ai_ml_projects(prof)
+                    if ok_ai:
+                        matched_ids.append(r.id)
+                        proj_map[r.id] = [{"quote": c.quote, "page_number": c.page_number} for c in cites]
+                    continue
+
+                proj_rows = proj_by_cand.get(r.id, [])
+                matching_projs: list[dict[str, Any]] = []
+                for p in proj_rows:
+                    blob = " ".join([p.name, p.description or "", p.technologies_json]).lower()
+                    if not query.strip() or any(
+                        _contains_term(blob, tok) for tok in query.lower().split() if len(tok) >= 2
+                    ):
+                        matching_projs.append(
+                            {"name": p.name, "description": p.description, "page_number": p.page_number}
+                        )
+                if matching_projs or r.id in rag_cand_ids:
+                    matched_ids.append(r.id)
+                    proj_map[r.id] = matching_projs
+
+            if len(rows) < 250:
+                break
+            offset += len(rows)
 
         return {"candidate_ids": matched_ids, "projects_by_candidate": proj_map, "count": len(matched_ids)}
 

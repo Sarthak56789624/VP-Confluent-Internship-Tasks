@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Bot, Check, Send, Sparkles, X } from "lucide-react";
+import { Bot, Check, Send, Sparkles, UserCheck, X } from "lucide-react";
 import { api, RankedCandidate, RankingResponse } from "../api/client";
 import { CandidateCard } from "../components/CandidateCard";
 import { Badge, Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader } from "../components/ui";
@@ -27,18 +27,20 @@ export function AIConversationalSearchScreen({
       .getConversation(conversationId)
       .then((conv) => {
         setMessages(
-          (conv.messages || []).map((m: any) => ({ role: m.role, text: m.content }))
+          (conv.messages || []).map((m: any) => ({
+            role: m.role,
+            text: m.content,
+            data: m.data || undefined,
+          }))
         );
         setPendingConfirm(conv.pending_confirmation || null);
       })
       .catch(() => {});
   }, [conversationId]);
 
-  async function sendQuery(e: React.FormEvent) {
-    e.preventDefault();
-    if (!input.trim()) return;
-    const text = input.trim();
-    setInput("");
+  async function submitText(rawText: string) {
+    const text = rawText.trim();
+    if (!text) return;
     setError("");
     setMessages((prev) => [...prev, { role: "user", text }]);
     setLoading(true);
@@ -58,6 +60,14 @@ export function AIConversationalSearchScreen({
     } finally {
       setLoading(false);
     }
+  }
+
+  async function sendQuery(e: React.FormEvent) {
+    e.preventDefault();
+    if (!input.trim()) return;
+    const text = input.trim();
+    setInput("");
+    await submitText(text);
   }
 
   async function handleConfirm(approved: boolean) {
@@ -132,6 +142,37 @@ export function AIConversationalSearchScreen({
                   </ul>
                 )}
 
+                {m.data?.spelling_suggestions?.length > 0 && (
+                  <div className="mt-2.5 rounded-lg border border-amber-200 bg-amber-50/80 p-2.5 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-100">
+                    <div className="mb-1.5 font-semibold">Related words detected for spelling:</div>
+                    <div className="space-y-1.5">
+                      {m.data.spelling_suggestions.map((s: any, i: number) => (
+                        <div key={i} className="flex flex-wrap items-center gap-1.5">
+                          <span className="line-through opacity-70">{s.original}</span>
+                          <span>→</span>
+                          <span className="font-semibold">{s.corrected}</span>
+                          {s.related_words?.length > 0 && (
+                            <>
+                              <span className="text-amber-700 dark:text-amber-300">• Related:</span>
+                              {s.related_words.map((rw: string) => (
+                                <button
+                                  key={rw}
+                                  type="button"
+                                  disabled={loading}
+                                  onClick={() => submitText(`Find ${rw}`)}
+                                  className="rounded-full border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-100 dark:hover:bg-amber-900/50"
+                                >
+                                  {rw}
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {m.data?.tool_history?.length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {m.data.tool_history.map((t: any, i: number) => (
@@ -145,13 +186,17 @@ export function AIConversationalSearchScreen({
                 {m.data?.matches?.length > 0 && (
                   <div className="mt-3 space-y-2">
                     {m.data.matches.map((cand: any) => (
-                      <div key={cand.candidate_id} className="flex items-center justify-between rounded-lg bg-white p-2.5 text-xs shadow-sm dark:bg-slate-900">
-                        <div>
+                      <div key={cand.candidate_id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white p-2.5 text-xs shadow-sm dark:bg-slate-900">
+                        <div className="min-w-0 flex-1">
                           <span className="font-semibold">{cand.full_name || cand.candidate_id}</span>{" "}
                           <span className="text-slate-500">({cand.total_full_time_years} yrs)</span>
                           <div className="text-slate-500">{cand.explanation}</div>
                         </div>
-                        <Button variant="secondary" onClick={() => onViewProfile(cand.candidate_id)}>Profile</Button>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button variant="secondary" onClick={() => onViewProfile(cand.candidate_id)}>
+                            <UserCheck className="h-3.5 w-3.5" /> Profile
+                          </Button>
+                        </div>
                       </div>
                     ))}
                   </div>

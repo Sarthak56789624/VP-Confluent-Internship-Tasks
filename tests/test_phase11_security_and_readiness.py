@@ -485,6 +485,10 @@ def test_sqlite_wal_recovery_large_scale_concurrent_search_and_fairness(
         r_ananya = agent.run(conversation_id="conv_prec_1", query="Ananya's resume")
         assert [m["full_name"] for m in r_ananya.matches] == ["Ananya Deshmukh"]
 
+        # Fuzzy typo tolerance: "businees anaylst" matches "Associate Product Manager" / "business" resume text or role
+        r_typo = agent.run(conversation_id="conv_prec_1b", query="I want profile for Ananaya Deshmukh")
+        assert [m["full_name"] for m in r_typo.matches] == ["Ananya Deshmukh"]
+
         r_pv = agent.run(conversation_id="conv_prec_2", query="Pressure vessel skills")
         assert [m["full_name"] for m in r_pv.matches] == ["SUSHIL SAHANI"]
 

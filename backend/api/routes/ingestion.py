@@ -1,5 +1,6 @@
 """Storage sources, resume repository, real file ingestion jobs, and resume preview endpoints."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -7,6 +8,7 @@ import mimetypes
 import os
 import re
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -19,11 +21,14 @@ from sqlalchemy.orm import Session
 
 from ai.embeddings.providers import build_embedding_provider
 from ai.extraction.extractor import ResumeExtractor
+from ai.extraction.schema import CandidateProfile
 from ai.rag.indexer import KnowledgeBaseIndexer
 from backend.core.auth import get_current_user, require_roles
 from backend.core.config import Settings, get_settings
 from backend.core.exceptions import DocumentProcessingError
+from backend.core.hardware import HardwareProfiler
 from backend.core.logging import get_logger
+from backend.core.resources import ResourceManager
 from database.models import (
     AuditLog,
     CandidateCertificationRecord,
@@ -231,6 +236,143 @@ def _parse_file_bytes(
     return [text], mime, False
 
 
+@dataclass
+class _PreparedResume:
+    file_name: str
+    mime_type: str
+    file_hash: str
+    profile: CandidateProfile
+    index_pages: list[str]
+
+
+def _worker_pool_size(settings: Settings) -> int:
+    if settings.max_workers is not None:
+        return max(1, min(8, settings.max_workers))
+    try:
+        plan = ResourceManager.build_plan(HardwareProfiler.collect(settings.data_dir), settings)
+        return max(1, min(8, plan.worker_concurrency))
+    except Exception:
+        return max(1, min(4, (os.cpu_count() or 2)))
+
+
+def _build_index_pages(
+    file_name: str,
+    pages: list[str],
+    needs_multimodal: bool,
+    profile: CandidateProfile,
+) -> list[str]:
+    if needs_multimodal and (profile.skills or profile.experience or profile.education):
+        summary_lines = [
+            f"Candidate: {profile.contact.full_name or file_name}",
+            f"Contact: {profile.contact.email or ''} | {profile.contact.phone or ''} | {profile.contact.location or ''}",
+            f"Total Experience: {profile.experience_summary.total_full_time_years} years",
+            "Skills: " + ", ".join(f"{s.name} ({s.competency_type})" for s in profile.skills),
+            "Education: "
+            + "; ".join(
+                f"{e.degree or ''} {e.field_of_study or ''} {e.institution or ''}".strip()
+                for e in profile.education
+            ),
+            "Certifications: " + ", ".join(c.name for c in profile.certifications),
+            "Experience:\n"
+            + "\n".join(
+                f"- {ex.job_title or ''} @ {ex.company or ''} ({ex.start_date_raw or ''} - {ex.end_date_raw or ''}): {'; '.join(ex.responsibilities)}"
+                for ex in profile.experience
+            ),
+        ]
+        return ["\n".join(line for line in summary_lines if line.strip())]
+    return list(pages)
+
+
+def _prepare_resume_payload(
+    *,
+    file_name: str,
+    data: Optional[bytes],
+    settings: Settings,
+    force_reextract: bool = False,
+    fallback_pages: Optional[list[str]] = None,
+    existing_hash: Optional[str] = None,
+    existing_mime: Optional[str] = None,
+) -> _PreparedResume:
+    """Thread-safe CPU/AI parsing & structured extraction without DB session access."""
+    extractor = ResumeExtractor(settings=settings)
+    if fallback_pages is not None:
+        pages = list(fallback_pages)
+        mime_type = existing_mime or "application/pdf"
+        file_hash = existing_hash or hashlib.sha256("\n\n".join(pages).encode("utf-8")).hexdigest()
+        profile = extractor.extract(pages=pages, use_cache=not force_reextract)
+        index_pages = list(pages)
+    else:
+        assert data is not None
+        file_hash = existing_hash or hashlib.sha256(data).hexdigest()
+        pages, mime_type, needs_multimodal = _parse_file_bytes(
+            file_name, data, settings=settings, allow_scanned_pdf_fallback=True
+        )
+        profile = extractor.extract(
+            pages=pages,
+            pdf_bytes=data if (needs_multimodal and mime_type == "application/pdf") else None,
+            use_cache=not force_reextract,
+        )
+        index_pages = _build_index_pages(file_name, pages, needs_multimodal, profile)
+
+    return _PreparedResume(
+        file_name=file_name,
+        mime_type=mime_type,
+        file_hash=file_hash,
+        profile=profile,
+        index_pages=index_pages,
+    )
+
+
+def _persist_prepared_resume(
+    db: Session,
+    *,
+    prepared: _PreparedResume,
+    source_id: str,
+    source_uri: str,
+    settings: Settings,
+    existing: Optional[ResumeRecord] = None,
+) -> tuple[ResumeRecord, str]:
+    if existing is None:
+        resume = ResumeRecord(
+            source_id=source_id,
+            source_uri=source_uri,
+            file_name=prepared.file_name,
+            mime_type=prepared.mime_type,
+            file_hash=prepared.file_hash,
+            status="indexed",
+        )
+        db.add(resume)
+        db.flush()
+    else:
+        resume = existing
+        resume.source_uri = source_uri
+        resume.mime_type = prepared.mime_type
+        resume.status = "indexed"
+
+    embedder = build_embedding_provider(settings)
+    indexer = KnowledgeBaseIndexer(db, embedder)
+    existing_cand = (
+        db.execute(select(CandidateProfileRecord).where(CandidateProfileRecord.resume_id == resume.id))
+        .scalars()
+        .first()
+    )
+    cand = indexer.upsert_candidate(
+        prepared.profile,
+        content_hash=prepared.file_hash,
+        resume_id=resume.id,
+        candidate_id=existing_cand.id if existing_cand else None,
+    )
+    indexer.index_chunks(
+        candidate_id=cand.id,
+        pages=prepared.index_pages,
+        resume_id=resume.id,
+        chunk_size=settings.chunk_size_chars,
+        chunk_overlap=settings.chunk_overlap_chars,
+        embed_batch_size=settings.embedding_batch_size or 16,
+    )
+    return resume, "reextracted" if existing is not None else "indexed"
+
+
 def _ingest_single_file(
     db: Session,
     *,
@@ -252,7 +394,6 @@ def _ingest_single_file(
         .first()
     )
     if existing is not None and not force_reextract:
-        # Also auto-upgrade stale empty profiles if user re-runs after parser/AI upgrades
         existing_cand = (
             db.execute(select(CandidateProfileRecord).where(CandidateProfileRecord.resume_id == existing.id))
             .scalars()
@@ -262,70 +403,21 @@ def _ingest_single_file(
             return existing, "skipped_duplicate"
 
     settings = get_settings()
-    pages, mime_type, needs_multimodal = _parse_file_bytes(
-        file_name, data, settings=settings, allow_scanned_pdf_fallback=True
+    prepared = _prepare_resume_payload(
+        file_name=file_name,
+        data=data,
+        settings=settings,
+        force_reextract=force_reextract,
+        existing_hash=file_hash,
     )
-
-    if existing is None:
-        resume = ResumeRecord(
-            source_id=source_id,
-            source_uri=source_uri,
-            file_name=file_name,
-            mime_type=mime_type,
-            file_hash=file_hash,
-            status="indexed",
-        )
-        db.add(resume)
-        db.flush()
-    else:
-        resume = existing
-        resume.source_uri = source_uri
-        resume.mime_type = mime_type
-        resume.status = "indexed"
-
-    extractor = ResumeExtractor(settings=settings)
-    profile = extractor.extract(
-        pages=pages,
-        pdf_bytes=data if (needs_multimodal and mime_type == "application/pdf") else None,
-        use_cache=not force_reextract,
+    return _persist_prepared_resume(
+        db,
+        prepared=prepared,
+        source_id=source_id,
+        source_uri=source_uri,
+        settings=settings,
+        existing=existing,
     )
-    index_pages = list(pages)
-    if needs_multimodal and (profile.skills or profile.experience or profile.education):
-        summary_lines = [
-            f"Candidate: {profile.contact.full_name or file_name}",
-            f"Contact: {profile.contact.email or ''} | {profile.contact.phone or ''} | {profile.contact.location or ''}",
-            f"Total Experience: {profile.experience_summary.total_full_time_years} years",
-            "Skills: " + ", ".join(f"{s.name} ({s.competency_type})" for s in profile.skills),
-            "Education: " + "; ".join(f"{e.degree or ''} {e.field_of_study or ''} {e.institution or ''}".strip() for e in profile.education),
-            "Certifications: " + ", ".join(c.name for c in profile.certifications),
-            "Experience:\n" + "\n".join(
-                f"- {ex.job_title or ''} @ {ex.company or ''} ({ex.start_date_raw or ''} - {ex.end_date_raw or ''}): {'; '.join(ex.responsibilities)}"
-                for ex in profile.experience
-            ),
-        ]
-        index_pages = ["\n".join(line for line in summary_lines if line.strip())]
-    embedder = build_embedding_provider(settings)
-    indexer = KnowledgeBaseIndexer(db, embedder)
-    existing_cand = (
-        db.execute(select(CandidateProfileRecord).where(CandidateProfileRecord.resume_id == resume.id))
-        .scalars()
-        .first()
-    )
-    cand = indexer.upsert_candidate(
-        profile,
-        content_hash=file_hash,
-        resume_id=resume.id,
-        candidate_id=existing_cand.id if existing_cand else None,
-    )
-    indexer.index_chunks(
-        candidate_id=cand.id,
-        pages=index_pages,
-        resume_id=resume.id,
-        chunk_size=settings.chunk_size_chars,
-        chunk_overlap=settings.chunk_overlap_chars,
-        embed_batch_size=settings.embedding_batch_size or 16,
-    )
-    return resume, "reextracted" if existing is not None else "indexed"
 
 
 @router.get("/sources")
@@ -770,33 +862,21 @@ def start_ingestion_job(
             and p.resolve().is_relative_to(root)
             and p.suffix.lower() in SUPPORTED_EXTENSIONS
         ]
-        job.total_discovered = len(files)
+        raw_items = []
         for path in files:
+            if path.stat().st_size > settings.max_resume_file_bytes:
+                job.failed_count += 1
+                errors_summary.append(f"{path.name}: exceeds max file size")
+                continue
             try:
-                if path.stat().st_size > settings.max_resume_file_bytes:
-                    job.failed_count += 1
-                    errors_summary.append(f"{path.name}: exceeds max file size")
-                    continue
-                with db.begin_nested():
-                    _, outcome = _ingest_single_file(
-                        db,
-                        source_id=src.id,
-                        source_uri=str(path),
-                        file_name=path.name,
-                        data=path.read_bytes(),
-                        force_reextract=payload.reprocess_existing,
-                    )
-                if outcome == "skipped_duplicate":
-                    skipped_count += 1
-                job.processed_count += 1
+                raw_items.append((str(path), path.name, path.read_bytes()))
             except Exception as exc:
-                logger.warning("Failed ingesting %s: %s", path.name, exc)
                 job.failed_count += 1
                 errors_summary.append(f"{path.name}: {exc}")
-        job.status = "completed"
+        job.total_discovered = len(files)
     else:
         try:
-            gdrive_items = list(_iter_gdrive_folder_files(src.location_uri))
+            raw_items = list(_iter_gdrive_folder_files(src.location_uri))
         except Exception as exc:
             job.status = "failed"
             db.commit()
@@ -804,26 +884,86 @@ def start_ingestion_job(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Google Drive scan failed: {exc}",
             ) from exc
-        job.total_discovered = len(gdrive_items)
-        for uri, fname, raw_bytes in gdrive_items:
-            try:
-                with db.begin_nested():
-                    _, outcome = _ingest_single_file(
-                        db,
-                        source_id=src.id,
-                        source_uri=uri,
-                        file_name=fname,
-                        data=raw_bytes,
-                        force_reextract=payload.reprocess_existing,
+        job.total_discovered = len(raw_items)
+
+    # Pre-filter duplicates cleanly via one batched hash lookup before spawning workers
+    to_process: list[tuple[str, str, bytes, str, Optional[ResumeRecord]]] = []
+    if raw_items:
+        hashed_items = [(uri, fname, raw_b, hashlib.sha256(raw_b).hexdigest()) for uri, fname, raw_b in raw_items]
+        hashes = [h[3] for h in hashed_items]
+        existing_rows = (
+            db.execute(
+                select(ResumeRecord).where(
+                    ResumeRecord.source_id == src.id,
+                    ResumeRecord.file_hash.in_(hashes),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        existing_by_hash = {r.file_hash: r for r in existing_rows}
+        existing_ids = [r.id for r in existing_rows]
+        populated_cand_resumes: set[str] = set()
+        if existing_ids and not payload.reprocess_existing:
+            populated_cand_resumes = {
+                cid
+                for cid in db.execute(
+                    select(CandidateProfileRecord.resume_id).where(
+                        CandidateProfileRecord.resume_id.in_(existing_ids),
+                        CandidateProfileRecord.total_full_time_years > 0,
                     )
-                if outcome == "skipped_duplicate":
-                    skipped_count += 1
+                )
+                .scalars()
+                .all()
+                if cid is not None
+            }
+
+        for uri, fname, raw_b, fhash in hashed_items:
+            ex = existing_by_hash.get(fhash)
+            if ex is not None and not payload.reprocess_existing and ex.id in populated_cand_resumes:
+                skipped_count += 1
                 job.processed_count += 1
-            except Exception as exc:
-                logger.warning("Failed ingesting Drive file %s: %s", fname, exc)
-                job.failed_count += 1
-                errors_summary.append(f"{fname}: {exc}")
-        job.status = "completed"
+                continue
+            to_process.append((uri, fname, raw_b, fhash, ex))
+
+    if to_process:
+        workers = min(_worker_pool_size(settings), len(to_process))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (
+                    uri,
+                    fname,
+                    ex,
+                    pool.submit(
+                        _prepare_resume_payload,
+                        file_name=fname,
+                        data=raw_b,
+                        settings=settings,
+                        force_reextract=payload.reprocess_existing,
+                        existing_hash=fhash,
+                    ),
+                )
+                for uri, fname, raw_b, fhash, ex in to_process
+            ]
+            for uri, fname, ex, fut in futures:
+                try:
+                    prepared = fut.result()
+                    with db.begin_nested():
+                        _persist_prepared_resume(
+                            db,
+                            prepared=prepared,
+                            source_id=src.id,
+                            source_uri=uri,
+                            settings=settings,
+                            existing=ex,
+                        )
+                    job.processed_count += 1
+                except Exception as exc:
+                    logger.warning("Failed ingesting %s: %s", fname, exc)
+                    job.failed_count += 1
+                    errors_summary.append(f"{fname}: {exc}")
+
+    job.status = "completed"
 
     db.add(
         AuditLog(
@@ -859,66 +999,69 @@ def reextract_all_resumes(
     current_user: UserRecord = Depends(require_roles("admin", "recruiter")),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Re-run extraction and RAG indexing across all stored resumes using current AI settings."""
+    """Re-run extraction and RAG indexing in parallel across stored resumes using current AI settings."""
+    settings = get_settings()
     rows = db.execute(select(ResumeRecord)).scalars().all()
     updated = 0
     failed = 0
     errors: list[str] = []
 
+    work_items: list[tuple[ResumeRecord, Optional[bytes], Optional[list[str]]]] = []
     for r in rows:
-        try:
-            src_path = Path(r.source_uri)
-            if src_path.is_file():
-                raw = src_path.read_bytes()
-            else:
-                chunks = (
-                    db.execute(
-                        select(ResumeChunkRecord)
-                        .where(ResumeChunkRecord.resume_id == r.id)
-                        .order_by(ResumeChunkRecord.chunk_index.asc())
-                    )
-                    .scalars()
-                    .all()
+        src_path = Path(r.source_uri)
+        if src_path.is_file():
+            work_items.append((r, src_path.read_bytes(), None))
+        else:
+            chunks = (
+                db.execute(
+                    select(ResumeChunkRecord)
+                    .where(ResumeChunkRecord.resume_id == r.id)
+                    .order_by(ResumeChunkRecord.chunk_index.asc())
                 )
-                if not chunks:
-                    failed += 1
-                    errors.append(f"{r.file_name}: source file unavailable")
-                    continue
-                raw = "\n\n".join(ch.content for ch in chunks).encode("utf-8")
-                with db.begin_nested():
-                    pages = [ch.content for ch in chunks]
-                    settings = get_settings()
-                    profile = ResumeExtractor(settings=settings).extract(pages=pages, use_cache=False)
-                    embedder = build_embedding_provider(settings)
-                    indexer = KnowledgeBaseIndexer(db, embedder)
-                    existing_cand = (
-                        db.execute(select(CandidateProfileRecord).where(CandidateProfileRecord.resume_id == r.id))
-                        .scalars()
-                        .first()
-                    )
-                    cand = indexer.upsert_candidate(
-                        profile,
-                        content_hash=r.file_hash,
-                        resume_id=r.id,
-                        candidate_id=existing_cand.id if existing_cand else None,
-                    )
-                    indexer.index_chunks(candidate_id=cand.id, pages=pages, resume_id=r.id)
-                updated += 1
+                .scalars()
+                .all()
+            )
+            if not chunks:
+                failed += 1
+                errors.append(f"{r.file_name}: source file unavailable")
                 continue
+            work_items.append((r, None, [ch.content for ch in chunks]))
 
-            with db.begin_nested():
-                _ingest_single_file(
-                    db,
-                    source_id=r.source_id,
-                    source_uri=r.source_uri,
-                    file_name=r.file_name,
-                    data=raw,
-                    force_reextract=True,
+    if work_items:
+        workers = min(_worker_pool_size(settings), len(work_items))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (
+                    r,
+                    pool.submit(
+                        _prepare_resume_payload,
+                        file_name=r.file_name,
+                        data=raw_bytes,
+                        settings=settings,
+                        force_reextract=True,
+                        fallback_pages=fb_pages,
+                        existing_hash=r.file_hash,
+                        existing_mime=r.mime_type,
+                    ),
                 )
-            updated += 1
-        except Exception as exc:
-            failed += 1
-            errors.append(f"{r.file_name}: {exc}")
+                for r, raw_bytes, fb_pages in work_items
+            ]
+            for r, fut in futures:
+                try:
+                    prepared = fut.result()
+                    with db.begin_nested():
+                        _persist_prepared_resume(
+                            db,
+                            prepared=prepared,
+                            source_id=r.source_id,
+                            source_uri=r.source_uri,
+                            settings=settings,
+                            existing=r,
+                        )
+                    updated += 1
+                except Exception as exc:
+                    failed += 1
+                    errors.append(f"{r.file_name}: {exc}")
 
     db.add(
         AuditLog(

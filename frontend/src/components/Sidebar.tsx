@@ -1,15 +1,12 @@
 import {
   Activity,
   Bot,
-  Cpu,
-  FileSearch,
   FolderOpen,
   GitCompare,
   History,
   LayoutDashboard,
   ListChecks,
   LogOut,
-  ShieldCheck,
   Sliders,
   UserCheck,
   Users,
@@ -22,15 +19,12 @@ export type ScreenId =
   | "chat"
   | "results"
   | "profile"
-  | "preview"
   | "compare"
   | "repository"
   | "ingestion"
   | "history"
   | "ai-config"
-  | "users"
-  | "system"
-  | "audit";
+  | "users";
 
 const NAV_GROUPS: Array<{
   heading: string;
@@ -50,7 +44,6 @@ const NAV_GROUPS: Array<{
     heading: "Candidates & Resumes",
     items: [
       { id: "profile", label: "Candidate Profile", icon: UserCheck },
-      { id: "preview", label: "Resume Preview", icon: FileSearch },
       { id: "repository", label: "Resume Repository", icon: FolderOpen },
       { id: "ingestion", label: "Ingestion Monitor", icon: Activity },
     ],
@@ -60,8 +53,6 @@ const NAV_GROUPS: Array<{
     items: [
       { id: "ai-config", label: "AI Configuration", icon: Sliders },
       { id: "users", label: "Users & Permissions", icon: Users },
-      { id: "system", label: "System Resources", icon: Cpu },
-      { id: "audit", label: "Audit Log", icon: ShieldCheck },
     ],
   },
 ];

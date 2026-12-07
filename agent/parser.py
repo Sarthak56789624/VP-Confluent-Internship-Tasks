@@ -61,6 +61,11 @@ TYPO_MAP = {
     "skil": "skill",
     "candiate": "candidate",
     "vesel": "vessel",
+    "businees": "business",
+    "buisness": "business",
+    "anaylst": "analyst",
+    "analist": "analyst",
+    "proflie": "profile",
 }
 
 VAGUE_PHRASES = {

@@ -4,10 +4,8 @@ import { api } from "../api/client";
 import { Badge, Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader, ProgressBar } from "../components/ui";
 
 export function ResumeRepositoryScreen({
-  onPreviewResume,
   onOpenCandidate,
 }: {
-  onPreviewResume: (resumeId: string) => void;
   onOpenCandidate: (candidateId: string) => void;
 }) {
   const [resumes, setResumes] = useState<any[]>([]);
@@ -286,7 +284,6 @@ export function ResumeRepositoryScreen({
                       </td>
                       <td className="py-2.5 pr-3"><Badge tone="success">{r.status}</Badge></td>
                       <td className="py-2.5 text-right space-x-1">
-                        <Button variant="ghost" onClick={() => onPreviewResume(r.id)}>Preview</Button>
                         {r.candidate_id && (
                           <Button variant="secondary" onClick={() => onOpenCandidate(r.candidate_id)}>Profile</Button>
                         )}

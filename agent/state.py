@@ -43,6 +43,8 @@ class GraphWorkflowState(TypedDict, total=False):
     provider_used: str
     needs_clarification: bool
     clarification_questions: list[str]
+    corrected_query: Optional[str]
+    spelling_suggestions: list[dict[str, Any]]
     matches: list[dict[str, Any]]
     comparison: list[dict[str, Any]]
     summary_text: str

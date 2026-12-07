@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from agent.executor import DeterministicQueryExecutor, ReasoningResponse
 from agent.parser import merge_follow_up_spec, parse_hr_query_deterministic
 from agent.spec import SearchSpecification
+from agent.spelling import SpellingSuggestion, format_spelling_banner, resolve_query_spelling
 from agent.state import AgentState, GraphWorkflowState
 from ai.embeddings.base import EmbeddingProvider
 from ai.llm.client import StructuredLLMClient
@@ -69,6 +70,9 @@ class ResumeReasoningAgent:
 
     def _node_understand_query(self, state: GraphWorkflowState) -> GraphWorkflowState:
         query = state["query"]
+        spell_res = resolve_query_spelling(query, db=self.db)
+        effective_query = spell_res.corrected_query
+
         prior_spec_raw = state.get("prior_spec")
         prior_spec = SearchSpecification.model_validate(prior_spec_raw) if prior_spec_raw else None
         prior_cands = state.get("prior_candidates") or []
@@ -82,7 +86,7 @@ class ResumeReasoningAgent:
             if chain:
                 spec, used_provider = self.llm_client.generate_structured(
                     prompt_builder=lambda fb: build_query_understanding_prompt(
-                        query,
+                        effective_query,
                         prior_spec=prior_spec,
                         prior_candidates=prior_cands,
                         validation_feedback=fb,
@@ -98,13 +102,21 @@ class ResumeReasoningAgent:
             logger.info("LLM NLU fallback to deterministic parser (%s)", exc)
 
         if spec is None:
-            spec = parse_hr_query_deterministic(query, prior_spec=prior_spec)
+            spec = parse_hr_query_deterministic(effective_query, prior_spec=prior_spec)
+
+        if spell_res.related_map:
+            merged_related = dict(spec.related_terms)
+            for k, vals in spell_res.related_map.items():
+                merged_related[k] = list(dict.fromkeys([*merged_related.get(k, []), *vals]))
+            spec.related_terms = merged_related
 
         return {
             "specification": spec.model_dump(mode="json"),
             "provider_used": used_provider,
             "needs_clarification": spec.needs_clarification or spec.intent == "clarify",
             "clarification_questions": spec.clarification_questions,
+            "corrected_query": effective_query if spell_res.suggestions else None,
+            "spelling_suggestions": [s.model_dump(mode="json") for s in spell_res.suggestions],
         }
 
     def _route_after_understanding(self, state: GraphWorkflowState) -> str:
@@ -127,13 +139,20 @@ class ResumeReasoningAgent:
             "summary_text": "Clarification needed before searching: " + " ".join(questions),
         }
 
+    def _with_spelling_banner(self, state: GraphWorkflowState, text: str) -> str:
+        raw_suggs = state.get("spelling_suggestions") or []
+        if not raw_suggs:
+            return text
+        banner = format_spelling_banner([SpellingSuggestion.model_validate(s) for s in raw_suggs])
+        return f"{banner}\n\n{text}" if banner else text
+
     def _node_execute_search(self, state: GraphWorkflowState) -> GraphWorkflowState:
         spec = SearchSpecification.model_validate(state["specification"])
         results = self.executor.execute_search(spec)
         return {
             "matches": [m.model_dump(mode="json") for m in results],
             "comparison": [],
-            "summary_text": f"Found {len(results)} matching candidate(s).",
+            "summary_text": self._with_spelling_banner(state, f"Found {len(results)} matching candidate(s)."),
         }
 
     def _node_execute_similar(self, state: GraphWorkflowState) -> GraphWorkflowState:
@@ -204,6 +223,8 @@ class ResumeReasoningAgent:
             specification=spec,
             needs_clarification=bool(final_state.get("needs_clarification", False)),
             clarification_questions=list(final_state.get("clarification_questions", [])),
+            corrected_query=final_state.get("corrected_query"),
+            spelling_suggestions=list(final_state.get("spelling_suggestions", [])),
             matches=final_state.get("matches", []),
             comparison=final_state.get("comparison", []),
             provider_used=final_state.get("provider_used", "deterministic_parser"),

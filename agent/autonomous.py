@@ -9,12 +9,12 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from typing_extensions import TypedDict
 
 from agent.parser import merge_follow_up_spec, parse_hr_query_deterministic
 from agent.spec import SearchSpecification
+from agent.spelling import SpellingSuggestion, format_spelling_banner, resolve_query_spelling
 from agent.tools import SENSITIVE_TOOLS, RecruitmentToolkit, ToolRunner
 from ai.embeddings.base import EmbeddingProvider
 from ai.extraction.schema import CandidateProfile
@@ -57,6 +57,8 @@ class AutonomousWorkflowState(TypedDict, total=False):
     awaiting_confirmation: bool
     needs_clarification: bool
     clarification_questions: list[str]
+    corrected_query: Optional[str]
+    spelling_suggestions: list[dict[str, Any]]
     loop_stopped_reason: Optional[str]
     summary_text: str
 
@@ -68,6 +70,8 @@ class AutonomousAgentResponse(BaseModel):
     specification: SearchSpecification
     needs_clarification: bool = False
     clarification_questions: list[str] = Field(default_factory=list)
+    corrected_query: Optional[str] = None
+    spelling_suggestions: list[dict[str, Any]] = Field(default_factory=list)
     awaiting_confirmation: bool = False
     pending_confirmation: Optional[dict[str, Any]] = None
     matches: list[dict[str, Any]] = Field(default_factory=list)
@@ -128,7 +132,9 @@ class AutonomousRecruitmentAgent:
 
     def _node_understand_query(self, state: AutonomousWorkflowState) -> AutonomousWorkflowState:
         query = state["query"].strip()
-        q_lower = query.lower()
+        spell_res = resolve_query_spelling(query, db=self.db)
+        effective_query = spell_res.corrected_query
+        q_lower = effective_query.lower()
         prior_spec_raw = state.get("prior_spec")
         prior_spec = SearchSpecification.model_validate(prior_spec_raw) if prior_spec_raw else None
         prior_cands = state.get("prior_candidates") or []
@@ -137,7 +143,7 @@ class AutonomousRecruitmentAgent:
         pending = state.get("pending_confirmation")
         is_confirm_phrase = bool(re.match(r"^(?:confirm|approve|yes|proceed|go\s+ahead)\b", q_lower))
         if pending and (state.get("confirmed") or is_confirm_phrase):
-            spec = prior_spec or SearchSpecification(intent="explain", semantic_query=query)
+            spec = prior_spec or SearchSpecification(intent="explain", semantic_query=effective_query)
             return {
                 "confirmed": True,
                 "specification": spec.model_dump(mode="json"),
@@ -149,7 +155,7 @@ class AutonomousRecruitmentAgent:
         wants_report = bool(re.search(r"\b(?:generate|create|export|prepare)\b.*\breport\b", q_lower))
         report_target_name: Optional[str] = None
         if wants_report:
-            m_name = re.search(r"\breport\s+for\s+([A-Za-z0-9 ._-]+)", query, re.I)
+            m_name = re.search(r"\breport\s+for\s+([A-Za-z0-9 ._-]+)", effective_query, re.I)
             if m_name:
                 report_target_name = m_name.group(1).strip().rstrip(".")
 
@@ -162,7 +168,7 @@ class AutonomousRecruitmentAgent:
             if chain:
                 spec, used_provider = self.llm_client.generate_structured(
                     prompt_builder=lambda fb: build_query_understanding_prompt(
-                        query,
+                        effective_query,
                         prior_spec=prior_spec,
                         prior_candidates=prior_cands,
                         validation_feedback=fb,
@@ -180,9 +186,15 @@ class AutonomousRecruitmentAgent:
         if spec is None:
             # If user solely asks for a report on a prior candidate, avoid triggering ambiguity clarification
             if wants_report and (prior_spec is not None or prior_cands or report_target_name):
-                spec = prior_spec or SearchSpecification(intent="explain", semantic_query=query)
+                spec = prior_spec or SearchSpecification(intent="explain", semantic_query=effective_query)
             else:
-                spec = parse_hr_query_deterministic(query, prior_spec=prior_spec)
+                spec = parse_hr_query_deterministic(effective_query, prior_spec=prior_spec)
+
+        if spell_res.related_map:
+            merged_related = dict(spec.related_terms)
+            for k, vals in spell_res.related_map.items():
+                merged_related[k] = list(dict.fromkeys([*merged_related.get(k, []), *vals]))
+            spec.related_terms = merged_related
 
         return {
             "specification": spec.model_dump(mode="json"),
@@ -191,6 +203,8 @@ class AutonomousRecruitmentAgent:
             "provider_used": used_provider,
             "needs_clarification": spec.needs_clarification or spec.intent == "clarify",
             "clarification_questions": spec.clarification_questions,
+            "corrected_query": effective_query if spell_res.suggestions else None,
+            "spelling_suggestions": [s.model_dump(mode="json") for s in spell_res.suggestions],
         }
 
     def _route_after_understand(self, state: AutonomousWorkflowState) -> str:
@@ -237,17 +251,7 @@ class AutonomousRecruitmentAgent:
         ):
             target_id = prior_ids[0] if prior_ids else ""
             if state.get("report_target_name"):
-                row = (
-                    self.db.execute(
-                        select(CandidateProfileRecord).where(
-                            func.lower(CandidateProfileRecord.full_name).like(
-                                f"%{state['report_target_name'].lower()}%"
-                            )
-                        )
-                    )
-                    .scalars()
-                    .first()
-                )
+                row = self.toolkit.executor._resolve_candidate_by_ref(state["report_target_name"])
                 if row is not None:
                     target_id = row.id
             if target_id:
@@ -279,7 +283,10 @@ class AutonomousRecruitmentAgent:
 
         if use_specialized_steps:
             if spec.mandatory.skills:
-                plan.append({"tool": "search_skills", "args": {"skills": spec.mandatory.skills}})
+                skill_args: dict[str, Any] = {"skills": spec.mandatory.skills}
+                if spec.related_terms:
+                    skill_args["related_terms"] = spec.related_terms
+                plan.append({"tool": "search_skills", "args": skill_args})
             if spec.mandatory.experience_range is not None:
                 rng = spec.mandatory.experience_range
                 plan.append(
@@ -293,7 +300,10 @@ class AutonomousRecruitmentAgent:
                     }
                 )
             if spec.mandatory.industries:
-                plan.append({"tool": "search_industry", "args": {"industries": spec.mandatory.industries}})
+                ind_args: dict[str, Any] = {"industries": spec.mandatory.industries}
+                if spec.related_terms:
+                    ind_args["related_terms"] = spec.related_terms
+                plan.append({"tool": "search_industry", "args": ind_args})
             if spec.mandatory.require_strong_ai_ml_projects:
                 plan.append(
                     {
@@ -636,12 +646,19 @@ class AutonomousRecruitmentAgent:
                 matches.append(
                     {
                         "candidate_id": cid,
+                        "resume_id": row.resume_id,
                         "full_name": row.full_name,
                         "total_full_time_years": yrs,
                         "evidence": ev_list,
                         "explanation": f"Verified candidate ({yrs} yrs full-time) with {len(ev_list)} evidence item(s).",
                     }
                 )
+        # Ensure every match item carries its resume_id for instant Resume Preview navigation
+        for m in matches:
+            if not m.get("resume_id") and m.get("candidate_id"):
+                cand_row = self.db.get(CandidateProfileRecord, m["candidate_id"])
+                if cand_row and cand_row.resume_id:
+                    m["resume_id"] = cand_row.resume_id
 
         if reports:
             summary = f"Generated {len(reports)} candidate report(s)."
@@ -657,7 +674,15 @@ class AutonomousRecruitmentAgent:
         elif errors and not matches:
             summary = f"Completed with tool errors ({'; '.join(errors)})."
         else:
-            summary = self._synthesize_research_answer(state["query"], matches, evidence_map)
+            summary = self._synthesize_research_answer(
+                state.get("corrected_query") or state["query"], matches, evidence_map
+            )
+
+        raw_suggs = state.get("spelling_suggestions") or []
+        if raw_suggs:
+            banner = format_spelling_banner([SpellingSuggestion.model_validate(s) for s in raw_suggs])
+            if banner:
+                summary = f"{banner}\n\n{summary}"
 
         return {"matches": matches, "summary_text": summary}
 
@@ -735,6 +760,8 @@ class AutonomousRecruitmentAgent:
             specification=spec,
             needs_clarification=bool(final.get("needs_clarification", False)),
             clarification_questions=list(final.get("clarification_questions", [])),
+            corrected_query=final.get("corrected_query"),
+            spelling_suggestions=list(final.get("spelling_suggestions", [])),
             awaiting_confirmation=bool(final.get("awaiting_confirmation", False)),
             pending_confirmation=final.get("pending_confirmation"),
             matches=list(final.get("matches", [])),

@@ -4,16 +4,35 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 from typing import Any, Optional
 
 import anthropic
 import requests
+from requests.adapters import HTTPAdapter
 
 from ai.extraction.rule_parser import parse_resume_structured_fallback
 from ai.providers.base import LLMProvider
 from ai.providers.registry import ProviderRegistry
 from backend.core.config import Settings
 from backend.core.exceptions import AIProviderError
+
+
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION: Optional[requests.Session] = None
+
+
+def _get_http_session() -> requests.Session:
+    """Return a connection-pooled HTTP session so 1,000+ LLM calls reuse TLS sockets."""
+    global _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            _HTTP_SESSION = session
+        return _HTTP_SESSION
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
@@ -55,7 +74,7 @@ class OllamaProvider(LLMProvider):
             "options": {"temperature": 0},
         }
         try:
-            resp = requests.post(
+            resp = _get_http_session().post(
                 f"{self.base_url}/api/chat", json=payload, timeout=120, **self._request_kwargs()
             )
         except requests.RequestException as exc:
@@ -67,7 +86,7 @@ class OllamaProvider(LLMProvider):
 
     def health_check(self) -> bool:
         try:
-            resp = requests.get(f"{self.base_url}/api/tags", timeout=1.5, **self._request_kwargs())
+            resp = _get_http_session().get(f"{self.base_url}/api/tags", timeout=1.5, **self._request_kwargs())
             return resp.ok
         except requests.RequestException:
             return False
@@ -117,7 +136,7 @@ class GeminiProvider(LLMProvider):
         for candidate_model in candidates:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=90)
+                resp = _get_http_session().post(url, headers=headers, json=payload, timeout=90)
             except requests.RequestException as exc:
                 last_err = f"Gemini connection error on {candidate_model}: {exc}"
                 continue
@@ -194,12 +213,13 @@ class OpenAICompatibleProvider(LLMProvider):
             "response_format": {"type": "json_object"},
         }
         try:
-            resp = requests.post(
+            session = _get_http_session()
+            resp = session.post(
                 f"{self.base_url}/chat/completions", headers=headers, json=payload, timeout=90
             )
             if resp.status_code == 400 and "response_format" in resp.text:
                 payload.pop("response_format", None)
-                resp = requests.post(
+                resp = session.post(
                     f"{self.base_url}/chat/completions", headers=headers, json=payload, timeout=90
                 )
         except requests.RequestException as exc:

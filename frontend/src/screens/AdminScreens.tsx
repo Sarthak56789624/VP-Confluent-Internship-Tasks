@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { api, AuthUser, SystemProfileResponse, UserRole } from "../api/client";
-import { Badge, Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader, StatTile } from "../components/ui";
+import { api, AuthUser, UserRole } from "../api/client";
+import { Badge, Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader } from "../components/ui";
 
 export function SearchHistoryScreen({ onOpenConversation }: { onOpenConversation: (id: string) => void }) {
   const [items, setItems] = useState<any[]>([]);
@@ -265,118 +265,6 @@ export function UsersManagementScreen() {
           )}
         </Card>
       </div>
-    </div>
-  );
-}
-
-export function SystemMonitorScreen() {
-  const [profile, setProfile] = useState<SystemProfileResponse | null>(null);
-  const [error, setError] = useState("");
-
-  async function load() {
-    setError("");
-    try {
-      setProfile(await api.systemProfile());
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
-
-  useEffect(() => {
-    load();
-  }, []);
-
-  if (error) return <ErrorBanner message={error} onRetry={load} />;
-  if (!profile) return <LoadingState message="Profiling hardware & OS resources..." />;
-
-  const gb = (b: number) => `${(b / 1024 ** 3).toFixed(2)} GB`;
-
-  return (
-    <div className="space-y-6">
-      <PageHeader
-        title="System Resource Monitor"
-        subtitle="Real-time OS, CPU, memory, disk, optional GPU, and adaptive concurrency status."
-        actions={<Button variant="secondary" onClick={load}>Refresh</Button>}
-      />
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatTile label="Operating System" value={profile.hardware.os.family} hint={`${profile.hardware.os.system} ${profile.hardware.os.release}`} />
-        <StatTile label="CPU" value={`${profile.hardware.cpu.logical_cores} cores`} hint={profile.hardware.cpu.architecture} />
-        <StatTile label="Memory Available" value={gb(profile.hardware.memory.available_bytes)} hint={`Total ${gb(profile.hardware.memory.total_bytes)}`} />
-        <StatTile label="Execution Device" value={profile.resource_plan.execution_device.toUpperCase()} hint={profile.hardware.gpu.detection_note} />
-      </div>
-      <Card>
-        <h2 className="mb-2 text-sm font-semibold">Resource Manager Allocation</h2>
-        <div className="text-sm text-slate-600 dark:text-slate-300">
-          Workers: <strong>{profile.resource_plan.worker_concurrency}</strong> • OCR Workers: <strong>{profile.resource_plan.ocr_concurrency}</strong> •
-          Parse Batch: <strong>{profile.resource_plan.parse_batch_size}</strong> • Embed Batch: <strong>{profile.resource_plan.embedding_batch_size}</strong>
-        </div>
-        <div className="mt-2 text-xs text-slate-500">{profile.resource_plan.throttle_reasons.join(" | ")}</div>
-      </Card>
-    </div>
-  );
-}
-
-export function AuditLogScreen() {
-  const [logs, setLogs] = useState<any[]>([]);
-  const [actionFilter, setActionFilter] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  async function load() {
-    setLoading(true);
-    setError("");
-    try {
-      const res = await api.auditLogs({ action: actionFilter });
-      setLogs(res.items);
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    load();
-  }, []);
-
-  return (
-    <div className="space-y-6">
-      <PageHeader title="Audit Log" subtitle="Immutable trail of logins, ingestion, searches, confirmations, and HR reviews." />
-      {error && <ErrorBanner message={error} />}
-      <Card>
-        <div className="mb-4 flex gap-2">
-          <input
-            type="text"
-            value={actionFilter}
-            onChange={(e) => setActionFilter(e.target.value)}
-            placeholder="Filter by action (e.g. rank_candidates, tool_executed)..."
-            className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-          />
-          <Button variant="secondary" onClick={load}>Filter</Button>
-        </div>
-        {loading ? <LoadingState /> : logs.length === 0 ? (
-          <EmptyState title="No audit events" description="Actions performed in the platform will appear here." />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 uppercase text-slate-500 dark:border-slate-800">
-                <tr><th className="py-2 pr-3">Time</th><th className="py-2 pr-3">Actor</th><th className="py-2 pr-3">Action</th><th className="py-2 pr-3">Resource</th><th className="py-2">Details</th></tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {logs.map((row) => (
-                  <tr key={row.id}>
-                    <td className="py-2 pr-3 whitespace-nowrap text-slate-400">{new Date(row.created_at).toLocaleString()}</td>
-                    <td className="py-2 pr-3 font-medium">{row.actor}</td>
-                    <td className="py-2 pr-3"><Badge tone="brand">{row.action}</Badge></td>
-                    <td className="py-2 pr-3">{row.resource_type}</td>
-                    <td className="py-2 font-mono text-[11px] text-slate-500">{JSON.stringify(row.details)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
     </div>
   );
 }

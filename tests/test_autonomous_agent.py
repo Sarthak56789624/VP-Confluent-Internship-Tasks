@@ -269,3 +269,56 @@ def test_human_confirmation_and_audit_trail_api(tmp_path, monkeypatch):
 
     get_settings.cache_clear()
 
+
+def test_conversational_spelling_correction_and_related_words(tmp_path, monkeypatch):
+    db_path = tmp_path / "spelling_agent.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    get_settings.cache_clear()
+    command.upgrade(Config("alembic.ini"), "head")
+
+    db = init_db_session(get_settings())()
+    try:
+        embedder = HashingEmbeddingProvider(dimension=128)
+        _seed_hr_candidates(db, embedder)
+        agent = AutonomousRecruitmentAgent(db, embedder, settings=Settings(_env_file=None))
+
+        # 1. Misspelled skills, role, and industry ("Pyton", "Kubernets", "develpers", "Helthcare")
+        r1 = agent.run(
+            conversation_id="sp-1",
+            query="Find Pyton and Kubernets develpers in Helthcare",
+        )
+        assert r1.status == "completed"
+        assert [m["full_name"] for m in r1.matches] == ["Dr. Maya Lin"]
+        corrected_map = {s["original"].lower(): s["corrected"] for s in r1.spelling_suggestions}
+        assert corrected_map.get("pyton") == "python"
+        assert corrected_map.get("kubernets") == "kubernetes"
+        assert corrected_map.get("helthcare") == "healthcare"
+        assert "Detected spelling related words" in r1.summary_text
+        for s in r1.spelling_suggestions:
+            assert s["corrected"] in s["related_words"]
+
+        # 2. Conversational phrasing with misspelled skill/name ("Give me resume of Arjun Mhta")
+        r2 = agent.run(
+            conversation_id="sp-2",
+            query="Give me resume of Arjun Mhta",
+        )
+        assert [m["full_name"] for m in r2.matches] == ["Arjun Mehta"]
+        assert any(s["corrected"] == "mehta" for s in r2.spelling_suggestions)
+
+        # 3. Similar-to name with spelling mistake ("Samra Khan")
+        r3 = agent.run(
+            conversation_id="sp-3",
+            query="Find candidates similar to Samra Khan",
+        )
+        assert any(m["full_name"] == "Dr. Maya Lin" for m in r3.matches)
+        assert any(s["corrected"] == "samira" for s in r3.spelling_suggestions)
+
+        # 4. Ambiguous prompt without typos must still request clarification with no bogus suggestions
+        r4 = agent.run(conversation_id="sp-4", query="Find good people")
+        assert r4.needs_clarification is True
+        assert r4.spelling_suggestions == []
+    finally:
+        db.close()
+        get_settings.cache_clear()
+
+
