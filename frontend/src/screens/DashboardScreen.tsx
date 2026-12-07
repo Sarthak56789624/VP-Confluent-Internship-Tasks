@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRight, Search } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { api } from "../api/client";
+import { SearchAutocompleteInput } from "../components/SearchAutocompleteInput";
 import { Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader, StatTile } from "../components/ui";
 import { ScreenId } from "../components/Sidebar";
 
@@ -52,17 +53,16 @@ export function DashboardScreen({
       {/* Search-first hero */}
       <Card className="border-indigo-200 bg-gradient-to-r from-indigo-50/80 to-white dark:border-indigo-900/60 dark:from-indigo-950/30 dark:to-slate-900">
         <form onSubmit={submitSearch} className="flex flex-wrap gap-3">
-          <div className="relative flex-1 min-w-[240px]">
-            <Search className="absolute left-3 top-2.5 h-5 w-5 text-slate-400" />
-            <input
-              type="text"
-              aria-label="Ask AI recruitment assistant"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="e.g. Find Python developers with 5-9 years in Healthcare and cloud deployment..."
-              className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-4 text-sm focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
-            />
-          </div>
+          <SearchAutocompleteInput
+            value={query}
+            onChange={setQuery}
+            onSelectSuggestion={(selected) => onQuickSearch(selected)}
+            ariaLabel="Ask AI recruitment assistant"
+            placeholder="e.g. Find Python developers with 5-9 years in Healthcare and cloud deployment..."
+            showLeadingIcon
+            className="flex-1 min-w-[240px]"
+            inputClassName="py-2.5 dark:bg-slate-950"
+          />
           <Button type="submit">
             Search & Rank <ArrowRight className="h-4 w-4" />
           </Button>

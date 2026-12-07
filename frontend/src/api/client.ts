@@ -187,6 +187,11 @@ export const api = {
   getReviews: (candidateId: string) => apiFetch<{ reviews: Array<any> }>(`/api/v1/ranking/reviews/${candidateId}`),
 
   // Autonomous Agent & Conversations
+  suggestQueries: (q: string, limit = 8) =>
+    apiFetch<{
+      query: string;
+      items: Array<{ text: string; label: string; category: string; subtitle?: string | null }>;
+    }>(`/api/v1/agent/suggest?q=${encodeURIComponent(q)}&limit=${limit}`),
   runAutonomousAgent: (payload: { query: string; conversation_id?: string; confirmed?: boolean }) =>
     apiFetch<any>("/api/v1/agent/autonomous", { method: "POST", body: JSON.stringify(payload) }),
   confirmAgentAction: (payload: { conversation_id: string; approved: boolean }) =>

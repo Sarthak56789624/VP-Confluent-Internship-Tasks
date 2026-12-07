@@ -322,3 +322,61 @@ def test_conversational_spelling_correction_and_related_words(tmp_path, monkeypa
         get_settings.cache_clear()
 
 
+def test_live_google_style_autocomplete_suggest_api(tmp_path, monkeypatch):
+    db_path = tmp_path / "suggest_api.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("RESUME_STORAGE_DIR", str(tmp_path / "data" / "resumes"))
+    monkeypatch.setenv("EXTRACTION_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "128")
+    get_settings.cache_clear()
+
+    command.upgrade(Config("alembic.ini"), "head")
+    db = init_db_session(get_settings())()
+    _seed_hr_candidates(db, HashingEmbeddingProvider(dimension=128))
+    db.close()
+
+    app = create_app()
+    with TestClient(app) as client:
+        tok = client.post(
+            "/api/v1/auth/setup-admin",
+            json={"email": "admin@test.local", "full_name": "Admin", "password": "secret123"},
+        ).json()["access_token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        # 1. Partial skill prefix
+        s_py = client.get("/api/v1/agent/suggest", params={"q": "py"}, headers=headers)
+        assert s_py.status_code == 200
+        texts_py = [i["text"].lower() for i in s_py.json()["items"]]
+        assert any("python" in t for t in texts_py)
+
+        # 2. Candidate name prefix
+        s_name = client.get("/api/v1/agent/suggest", params={"q": "arju"}, headers=headers)
+        assert s_name.status_code == 200
+        assert any(i["text"] == "Arjun Mehta" and i["category"] == "candidate" for i in s_name.json()["items"])
+
+        # 3. Typo live suggestion ("pyton" -> "python")
+        s_typo = client.get("/api/v1/agent/suggest", params={"q": "pyton"}, headers=headers)
+        assert s_typo.status_code == 200
+        assert any(i["text"].lower() == "python" and i["category"] == "spelling" for i in s_typo.json()["items"])
+
+        # 4. Multi-word trailing completion ("Python in heal" -> "Python in Healthcare")
+        s_multi = client.get("/api/v1/agent/suggest", params={"q": "Python in heal"}, headers=headers)
+        assert s_multi.status_code == 200
+        assert any(i["text"].lower() == "python in healthcare" for i in s_multi.json()["items"])
+
+        # 5. Ranking endpoint also handles typo queries directly
+        rk = client.post(
+            "/api/v1/ranking/rank",
+            headers=headers,
+            json={"query": "Find Pyton developer in Helthcare"},
+        )
+        assert rk.status_code == 200
+        rec_names = {c["full_name"] for c in rk.json()["recommended_for_review"]}
+        assert {"Dr. Maya Lin", "Arjun Mehta"}.issubset(rec_names)
+
+    get_settings.cache_clear()
+
+

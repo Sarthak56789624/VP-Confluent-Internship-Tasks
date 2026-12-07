@@ -1,9 +1,10 @@
 """Database engine, session factory, and health verification."""
 from collections.abc import Generator
+import os
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from backend.core.config import Settings, get_settings
@@ -59,7 +60,24 @@ _SESSION_FACTORY: Optional[sessionmaker[Session]] = None
 def init_db_session(settings: Optional[Settings] = None) -> sessionmaker[Session]:
     """Initialize global engine and session factory."""
     global _ENGINE, _SESSION_FACTORY
-    _ENGINE = build_engine(settings)
+    cfg = settings or get_settings()
+    if os.environ.get("VERCEL"):
+        cfg.ensure_directories()
+    _ENGINE = build_engine(cfg)
+    if (os.environ.get("VERCEL") or os.environ.get("AUTO_MIGRATE", "").lower() == "true") and not inspect(
+        _ENGINE
+    ).has_table("users"):
+        try:
+            from alembic import command
+            from alembic.config import Config
+
+            alembic_ini = Path(__file__).resolve().parent.parent / "alembic.ini"
+            if alembic_ini.is_file():
+                acfg = Config(str(alembic_ini))
+                acfg.set_main_option("sqlalchemy.url", cfg.database_url)
+                command.upgrade(acfg, "head")
+        except Exception:
+            pass
     _SESSION_FACTORY = sessionmaker(bind=_ENGINE, autoflush=False, autocommit=False, future=True)
     return _SESSION_FACTORY
 

@@ -1,0 +1,17 @@
+.venv/
+venv/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+service_account.json
+resume_cache*.json

@@ -1,9 +1,10 @@
 """Environment-driven application configuration with OS-agnostic paths."""
 from functools import lru_cache
+import os
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -86,6 +87,41 @@ class Settings(BaseSettings):
     # CORS & LAN Access
     lan_mode: bool = False
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080"
+
+    @model_validator(mode="after")
+    def _apply_runtime_defaults(self) -> "Settings":
+        # Support Vercel / Neon Postgres environment variable names seamlessly
+        if self.database_url == "sqlite:///./data/resume_intelligence.db":
+            env_pg = (
+                os.environ.get("POSTGRES_PRISMA_URL")
+                or os.environ.get("POSTGRES_URL")
+                or os.environ.get("DATABASE_URL_POOLED")
+            )
+            if env_pg:
+                self.database_url = env_pg
+
+        if self.database_url.startswith("postgres://"):
+            self.database_url = "postgresql+psycopg://" + self.database_url.removeprefix("postgres://")
+        elif self.database_url.startswith("postgresql://"):
+            self.database_url = "postgresql+psycopg://" + self.database_url.removeprefix("postgresql://")
+
+        # On Vercel serverless runtime, only /tmp is writable
+        if os.environ.get("VERCEL"):
+            tmp_root = Path("/tmp/resume_intel")
+            if self.data_dir == Path("data"):
+                self.data_dir = tmp_root / "data"
+            if self.resume_storage_dir == Path("data") / "resumes":
+                self.resume_storage_dir = tmp_root / "data" / "resumes"
+            if self.extraction_cache_dir == Path("data") / "extraction_cache":
+                self.extraction_cache_dir = tmp_root / "data" / "extraction_cache"
+            if self.log_dir == Path("logs"):
+                self.log_dir = tmp_root / "logs"
+            if self.database_url == "sqlite:///./data/resume_intelligence.db":
+                self.database_url = f"sqlite:///{(tmp_root / 'resume_intelligence.db').as_posix()}"
+            if "CORS_ORIGINS" not in os.environ and "*" not in self.cors_origins:
+                self.cors_origins = "*"
+
+        return self
 
     def ensure_directories(self) -> None:
         """Create required local working directories safely across OSes."""

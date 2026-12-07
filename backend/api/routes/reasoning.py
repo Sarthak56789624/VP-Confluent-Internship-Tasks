@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from agent.autonomous import AutonomousRecruitmentAgent
 from agent.graph import ResumeReasoningAgent
 from agent.spec import SearchSpecification
+from agent.spelling import suggest_autocomplete
 from ai.embeddings.providers import build_embedding_provider
 from backend.core.auth import get_current_user, require_roles
 from backend.core.config import get_settings
@@ -220,6 +221,18 @@ def confirm_pending_action(
     conv.updated_at = datetime.now(timezone.utc)
     db.commit()
     return response.model_dump(mode="json")
+
+
+@router.get("/suggest")
+def get_search_suggestions(
+    q: str = "",
+    limit: int = 8,
+    _user: UserRecord = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return Google-style live autocomplete suggestions from indexed candidates and skills."""
+    items = suggest_autocomplete(q, db=db, limit=limit)
+    return {"query": q, "items": [item.model_dump(mode="json") for item in items]}
 
 
 @router.get("/conversations")

@@ -1,10 +1,13 @@
 """FastAPI application entrypoint for AI Resume Intelligence Agent."""
 import json
+import os
+from pathlib import Path
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect
 
 from backend.api.routes import admin, auth, extraction, health, ingestion, rag, ranking, reasoning, system
 from backend.core.config import get_settings
@@ -29,6 +32,20 @@ async def lifespan(app: FastAPI):
         log_file=settings.log_file,
     )
     session_factory = init_db_session(settings)
+    if os.environ.get("VERCEL") or os.environ.get("AUTO_MIGRATE", "").lower() == "true":
+        try:
+            engine = session_factory.kw.get("bind")
+            if engine is not None and not inspect(engine).has_table("users"):
+                from alembic import command
+                from alembic.config import Config
+
+                alembic_ini = Path(__file__).resolve().parent.parent / "alembic.ini"
+                if alembic_ini.is_file():
+                    cfg = Config(str(alembic_ini))
+                    cfg.set_main_option("sqlalchemy.url", settings.database_url)
+                    command.upgrade(cfg, "head")
+        except Exception as exc:
+            logger.warning("Auto-migration skipped/failed: %s", exc)
     # Restore persisted AI config overrides from DB across server restarts
     try:
         db = session_factory()

@@ -8,9 +8,15 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from agent.executor import _candidate_search_corpus, _contains_term, evaluate_boolean_node
+from agent.executor import (
+    _candidate_search_corpus,
+    _contains_term,
+    _contains_term_or_related,
+    evaluate_boolean_node,
+)
 from agent.parser import parse_hr_query_deterministic
 from agent.spec import SearchSpecification
+from agent.spelling import resolve_query_spelling
 from ai.embeddings.base import EmbeddingProvider
 from ai.extraction.schema import CandidateProfile
 from ai.rag.retriever import RAGRetriever
@@ -94,22 +100,25 @@ class CandidateRankingEngine:
         weights: RankingWeights,
         semantic_scores_by_cand: dict[str, float],
         semantic_cites_by_cand: dict[str, list[dict[str, Any]]],
+        chunk_texts: Optional[list[str]] = None,
     ) -> CandidateFeatureVector:
         # Ignore any protected attributes in extensions when computing features
         profile = CandidateProfile.model_validate(json.loads(row.profile_json))
         profile.extensions = strip_protected_attributes(profile.extensions)
 
-        chunk_rows = (
-            self.db.execute(
-                select(ResumeChunkRecord)
-                .where(ResumeChunkRecord.candidate_id == row.id)
-                .order_by(ResumeChunkRecord.chunk_index)
-                .limit(20)
+        if chunk_texts is None:
+            chunk_rows = (
+                self.db.execute(
+                    select(ResumeChunkRecord)
+                    .where(ResumeChunkRecord.candidate_id == row.id)
+                    .order_by(ResumeChunkRecord.chunk_index)
+                    .limit(20)
+                )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
-        corpus = _candidate_search_corpus(profile, [c.content for c in chunk_rows])
+            chunk_texts = [c.content for c in chunk_rows]
+        corpus = _candidate_search_corpus(profile, chunk_texts)
 
         # 1. Mandatory check (must be evaluated before preference ranking)
         failed_mandatory: list[str] = []
@@ -129,15 +138,15 @@ class CandidateRankingEngine:
                 failed_mandatory.append("Did not satisfy mandatory boolean condition")
 
         for req_sk in spec.mandatory.skills:
-            if not _contains_term(corpus, req_sk):
+            if not _contains_term_or_related(corpus, req_sk, spec.related_terms)[0]:
                 failed_mandatory.append(f"Missing mandatory skill: {req_sk}")
 
         for req_ind in spec.mandatory.industries:
-            if not _contains_term(corpus, req_ind):
+            if not _contains_term_or_related(corpus, req_ind, spec.related_terms)[0]:
                 failed_mandatory.append(f"Missing mandatory industry: {req_ind}")
 
         for req_cert in spec.mandatory.certifications:
-            if not _contains_term(corpus, req_cert):
+            if not _contains_term_or_related(corpus, req_cert, spec.related_terms)[0]:
                 failed_mandatory.append(f"Missing mandatory certification: {req_cert}")
 
         if spec.excluded.exclude_internships and row.total_full_time_months == 0 and any(
@@ -322,12 +331,19 @@ class CandidateRankingEngine:
         limit: int = 20,
     ) -> RankingResponse:
         """Rank candidates with mandatory gating first, weighted scoring, and full explanations."""
-        active_spec = spec or parse_hr_query_deterministic(query)
+        spell_res = resolve_query_spelling(query, db=self.db)
+        effective_query = spell_res.corrected_query or query
+        if spec is None:
+            active_spec = parse_hr_query_deterministic(effective_query)
+            if spell_res.related_map:
+                active_spec.related_terms = spell_res.related_map
+        else:
+            active_spec = spec
         active_weights = weights or RankingWeights()
 
         sem_page = (
-            self.retriever.search(active_spec.semantic_query or query, mode="semantic", limit=100)
-            if (active_spec.semantic_query or query).strip()
+            self.retriever.search(active_spec.semantic_query or effective_query, mode="semantic", limit=100)
+            if (active_spec.semantic_query or effective_query).strip()
             else None
         )
         sem_scores: dict[str, float] = {}
@@ -362,8 +378,31 @@ class CandidateRankingEngine:
             )
             if not rows:
                 break
+            cand_ids = [r.id for r in rows]
+            chunk_rows = (
+                self.db.execute(
+                    select(ResumeChunkRecord.candidate_id, ResumeChunkRecord.content)
+                    .where(ResumeChunkRecord.candidate_id.in_(cand_ids))
+                    .order_by(ResumeChunkRecord.candidate_id, ResumeChunkRecord.chunk_index)
+                )
+                .all()
+            )
+            chunks_by_cand: dict[str, list[str]] = {}
+            for cid, content in chunk_rows:
+                lst = chunks_by_cand.setdefault(cid, [])
+                if len(lst) < 20:
+                    lst.append(content)
             for row in rows:
-                features.append(self._extract_features(row, active_spec, active_weights, sem_scores, sem_cites))
+                features.append(
+                    self._extract_features(
+                        row,
+                        active_spec,
+                        active_weights,
+                        sem_scores,
+                        sem_cites,
+                        chunk_texts=chunks_by_cand.get(row.id, []),
+                    )
+                )
             if len(rows) < batch_size:
                 break
             offset += len(rows)

@@ -62,3 +62,16 @@ def test_embedding_provider_cache_and_high_volume_tool_pagination(tmp_path, monk
     finally:
         db.close()
         get_settings.cache_clear()
+
+
+def test_vercel_entrypoint_and_serverless_config(monkeypatch):
+    from api.index import app as vercel_app
+
+    assert vercel_app is not None
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-cool-db.neon.tech/neondb?sslmode=require")
+    get_settings.cache_clear()
+    cfg = Settings(_env_file=None)
+    assert cfg.database_url.startswith("postgresql+psycopg://")
+    assert str(cfg.data_dir).replace("\\", "/").startswith("/tmp/resume_intel")
+    get_settings.cache_clear()

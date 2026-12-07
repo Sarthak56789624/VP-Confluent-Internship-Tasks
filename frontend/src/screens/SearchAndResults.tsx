@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Bot, Check, Send, Sparkles, UserCheck, X } from "lucide-react";
 import { api, RankedCandidate, RankingResponse } from "../api/client";
 import { CandidateCard } from "../components/CandidateCard";
+import { SearchAutocompleteInput } from "../components/SearchAutocompleteInput";
 import { Badge, Button, Card, EmptyState, ErrorBanner, LoadingState, PageHeader } from "../components/ui";
 
 export function AIConversationalSearchScreen({
@@ -225,12 +226,18 @@ export function AIConversationalSearchScreen({
         )}
 
         <form onSubmit={sendQuery} className="flex gap-2">
-          <input
-            type="text"
+          <SearchAutocompleteInput
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={setInput}
+            onSelectSuggestion={(text) => {
+              setInput("");
+              submitText(text);
+            }}
             placeholder="Ask a requirement or follow-up refinement..."
-            className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-800"
+            ariaLabel="Ask a requirement or follow-up refinement"
+            className="flex-1 min-w-[240px]"
+            inputClassName="py-2.5"
+            dropdownPlacement="top"
           />
           <Button type="submit" disabled={loading}>
             <Send className="h-4 w-4" /> {loading ? "Thinking..." : "Send"}
@@ -308,12 +315,14 @@ export function CandidateSearchResultsScreen({
           }}
           className="flex flex-wrap gap-2"
         >
-          <input
-            type="text"
+          <SearchAutocompleteInput
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={setQuery}
+            onSelectSuggestion={(selected) => runRank(selected)}
             placeholder="Enter HR requirement (e.g. Python developer 5-9 years in Healthcare)..."
-            className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+            ariaLabel="Search candidates and ranking requirements"
+            showLeadingIcon
+            className="flex-1 min-w-[240px]"
           />
           <Button type="submit" disabled={loading}>{loading ? "Ranking..." : "Rank Candidates"}</Button>
         </form>

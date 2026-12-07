@@ -17,6 +17,7 @@ from database.models import (
     CandidateProfileRecord,
     CandidateProjectRecord,
     CandidateSkillRecord,
+    ConversationRecord,
     ResumeChunkRecord,
 )
 
@@ -419,3 +420,211 @@ def format_spelling_banner(suggestions: list[SpellingSuggestion]) -> str:
         else:
             parts.append(f'"{item.original}" → {item.corrected}')
     return "Detected spelling related words: " + "; ".join(parts)
+
+
+class AutocompleteSuggestion(BaseModel):
+    text: str
+    label: str
+    category: str  # candidate | skill | role | industry | certification | history | spelling | keyword
+    subtitle: Optional[str] = None
+
+
+_AUTOCOMPLETE_CACHE: dict[tuple[str, int, int], list[tuple[str, str, str, int]]] = {}
+
+
+def _get_autocomplete_entries(db: Optional[Session]) -> list[tuple[str, str, str, int]]:
+    """Build and cache categorized (display_text, lower_text, category, priority) suggestions."""
+    cache_key: Optional[tuple[str, int, int]] = None
+    if db is not None:
+        db_url = str(db.bind.url) if db.bind is not None else "mem"
+        cand_count = int(db.scalar(select(func.count()).select_from(CandidateProfileRecord)) or 0)
+        chunk_count = int(db.scalar(select(func.count()).select_from(ResumeChunkRecord)) or 0)
+        cache_key = (db_url, cand_count, chunk_count)
+        with _VOCAB_LOCK:
+            cached = _AUTOCOMPLETE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
+    entries_by_low: dict[str, tuple[str, str, str, int]] = {}
+
+    def _add(display: Optional[str], category: str, priority: int) -> None:
+        if not display:
+            return
+        cleaned = re.sub(r"\s+", " ", display.strip())
+        if len(cleaned) < 2 or len(cleaned) > 70:
+            return
+        low = cleaned.lower()
+        existing = entries_by_low.get(low)
+        if existing is None or priority > existing[3]:
+            entries_by_low[low] = (cleaned, low, category, priority)
+
+    if db is not None:
+        for full_name, location in db.execute(
+            select(CandidateProfileRecord.full_name, CandidateProfileRecord.location)
+        ).all():
+            _add(full_name, "candidate", 100)
+            _add(location, "keyword", 55)
+
+        for skill_name, in db.execute(select(CandidateSkillRecord.skill_name)).all():
+            _add(skill_name, "skill", 95)
+
+        for job_title, industry in db.execute(
+            select(CandidateExperienceRecord.job_title, CandidateExperienceRecord.industry)
+        ).all():
+            _add(job_title, "role", 90)
+            _add(industry, "industry", 80)
+
+        for cert_name, in db.execute(select(CandidateCertificationRecord.name)).all():
+            _add(cert_name, "certification", 82)
+
+        for proj_name, in db.execute(select(CandidateProjectRecord.name)).all():
+            if proj_name and len(proj_name.split()) <= 5:
+                _add(proj_name, "keyword", 60)
+
+    for s in KNOWN_SKILLS:
+        _add(s.title() if len(s) > 3 else s.upper(), "skill", 70)
+    for ind in KNOWN_INDUSTRIES:
+        _add(ind.title(), "industry", 65)
+    for cert in KNOWN_CERTS:
+        _add(cert.upper() if len(cert) <= 6 else cert.title(), "certification", 62)
+    for role in sorted(DOMAIN_ROLE_WORDS):
+        _add(role, "role", 50)
+
+    entries = list(entries_by_low.values())
+    if cache_key is not None:
+        with _VOCAB_LOCK:
+            if len(_AUTOCOMPLETE_CACHE) >= 8:
+                _AUTOCOMPLETE_CACHE.clear()
+            _AUTOCOMPLETE_CACHE[cache_key] = entries
+    return entries
+
+
+def suggest_autocomplete(
+    query: str,
+    *,
+    db: Optional[Session] = None,
+    limit: int = 8,
+) -> list[AutocompleteSuggestion]:
+    """Return instant Google-style search suggestions for partial or misspelled HR queries."""
+    max_items = max(1, min(limit, 15))
+    raw = query or ""
+    q_stripped = re.sub(r"\s+", " ", raw.strip())
+    q_low = q_stripped.lower()
+    entries = _get_autocomplete_entries(db)
+
+    history_entries: list[tuple[str, str, str, int]] = []
+    if db is not None:
+        recent_titles = (
+            db.execute(
+                select(ConversationRecord.title)
+                .order_by(ConversationRecord.updated_at.desc())
+                .limit(12)
+            )
+            .scalars()
+            .all()
+        )
+        for t in recent_titles:
+            if t and 3 <= len(t.strip()) <= 80:
+                clean_t = t.strip()
+                history_entries.append((clean_t, clean_t.lower(), "history", 85))
+
+    pool = history_entries + entries
+
+    if not q_low:
+        # Starter suggestions on focus: recent queries + top candidates, skills & roles
+        seen_empty: set[str] = set()
+        starters: list[AutocompleteSuggestion] = []
+        for disp, low, cat, _prio in sorted(pool, key=lambda e: (-e[3], len(e[0]), e[1])):
+            if low in seen_empty or cat == "keyword":
+                continue
+            seen_empty.add(low)
+            starters.append(AutocompleteSuggestion(text=disp, label=disp, category=cat))
+            if len(starters) >= max_items:
+                break
+        return starters
+
+    scored: dict[str, tuple[float, AutocompleteSuggestion]] = {}
+
+    def _push(text: str, label: str, category: str, score: float, subtitle: Optional[str] = None) -> None:
+        key = text.strip().lower()
+        if not key:
+            return
+        cur = scored.get(key)
+        if cur is None or score > cur[0]:
+            scored[key] = (
+                score,
+                AutocompleteSuggestion(text=text.strip(), label=label.strip(), category=category, subtitle=subtitle),
+            )
+
+    # 1. Direct phrase prefix and word-boundary matches against full query
+    for disp, low, cat, prio in pool:
+        if low == q_low:
+            _push(disp, disp, cat, 300.0 + prio)
+        elif low.startswith(q_low):
+            _push(disp, disp, cat, 220.0 + prio - 0.1 * len(low))
+        elif re.search(rf"(?<!\w){re.escape(q_low)}", low):
+            _push(disp, disp, cat, 160.0 + prio - 0.1 * len(low))
+
+    # 2. Trailing-word completion & live spelling correction for multi-word queries
+    trailing_space = raw.endswith(" ")
+    tokens = q_stripped.split(" ") if q_stripped else []
+    tail = "" if trailing_space else (tokens[-1].lower() if tokens else "")
+    head = q_stripped if trailing_space else " ".join(tokens[:-1]).strip()
+
+    if len(tokens) >= 1 and tail and len(tail) >= 2:
+        for disp, low, cat, prio in entries:
+            if head:
+                if low.startswith(tail):
+                    full_text = f"{head} {disp}"
+                    _push(full_text, disp, cat, 190.0 + prio - 0.1 * len(low))
+                elif " " not in low and len(tail) >= 3:
+                    typo_target = TYPO_MAP.get(tail)
+                    ratio = SequenceMatcher(None, tail, low).ratio()
+                    if typo_target == low or (ratio >= 0.72 and abs(len(low) - len(tail)) <= 3):
+                        full_text = f"{head} {disp}"
+                        _push(
+                            full_text,
+                            disp,
+                            "spelling",
+                            175.0 + ratio * 40.0 + prio * 0.2,
+                            subtitle=f'Did you mean "{disp}"?',
+                        )
+            elif len(tail) >= 3 and " " not in low:
+                typo_target = TYPO_MAP.get(tail)
+                ratio = SequenceMatcher(None, tail, low).ratio()
+                if typo_target == low or (
+                    not low.startswith(tail) and ratio >= 0.72 and abs(len(low) - len(tail)) <= 3
+                ):
+                    _push(
+                        disp,
+                        disp,
+                        "spelling",
+                        150.0 + ratio * 40.0 + prio * 0.2,
+                        subtitle=f'Related to "{tail}"',
+                    )
+
+        # Also check DB corpus words (e.g. if user misspelled a resume word not in skill list)
+        if len(scored) < max_items and db is not None and len(tail) >= 3:
+            core_w, db_w, all_w, db_ph = _collect_vocabulary(db)
+            corr, rel_list = _find_related_words_for_typo(
+                tail, core_words=core_w, db_words=db_w, all_targets=all_w, db_phrases=db_ph
+            )
+            for idx, rw in enumerate([corr, *rel_list] if corr else rel_list):
+                if not rw:
+                    continue
+                cand_text = f"{head} {rw}" if head else rw
+                _push(
+                    cand_text,
+                    rw,
+                    "spelling",
+                    145.0 - idx * 3.0,
+                    subtitle=f'Spelling match for "{tail}"',
+                )
+    elif trailing_space and head:
+        # Helpful next-word completions after space (e.g. "python " -> "python developer", "python in healthcare")
+        for disp, _low, cat, prio in entries:
+            if cat in ("role", "skill", "industry") and prio >= 65 and disp.lower() not in head.lower():
+                _push(f"{head} {disp}", disp, cat, 120.0 + prio)
+
+    ranked = sorted(scored.values(), key=lambda pair: (-pair[0], len(pair[1].text), pair[1].text.lower()))
+    return [item for _, item in ranked[:max_items]]

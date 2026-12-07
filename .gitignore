@@ -4,6 +4,7 @@ service_account.json
 !package.json
 !package-lock.json
 !tsconfig*.json
+!vercel.json
 .env
 .env.*
 !.env.example
