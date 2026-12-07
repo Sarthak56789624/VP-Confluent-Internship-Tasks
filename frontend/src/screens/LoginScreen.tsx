@@ -5,6 +5,7 @@ import { Button, Card, ErrorBanner, LoadingState } from "../components/ui";
 
 export function LoginScreen({ onAuthenticated }: { onAuthenticated: (user: AuthUser) => void }) {
   const [initialized, setInitialized] = useState<boolean | null>(null);
+  const [ephemeralDbWarning, setEphemeralDbWarning] = useState(false);
   const [email, setEmail] = useState("");
   const [fullName, setFullName] = useState("");
   const [password, setPassword] = useState("");
@@ -19,6 +20,16 @@ export function LoginScreen({ onAuthenticated }: { onAuthenticated: (user: AuthU
         setError(err.message);
         setInitialized(true);
       });
+    if (window.location.hostname.endsWith(".vercel.app")) {
+      fetch("/health/ready")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((h) => {
+          if (h?.database?.detail === "sqlite") {
+            setEphemeralDbWarning(true);
+          }
+        })
+        .catch(() => {});
+    }
   }, []);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -62,6 +73,12 @@ export function LoginScreen({ onAuthenticated }: { onAuthenticated: (user: AuthU
         </div>
 
         {error && <div className="mb-4"><ErrorBanner message={error} /></div>}
+
+        {ephemeralDbWarning && (
+          <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <strong>Persistent Database Required on Vercel:</strong> Currently running on ephemeral SQLite, so accounts and uploads do not persist across serverless requests. Connect a free <strong>Neon Postgres</strong> database in Vercel Marketplace (<code>POSTGRES_URL</code> / <code>DATABASE_URL</code>) and redeploy.
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           {!initialized && (

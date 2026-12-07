@@ -54,6 +54,15 @@ export default function App() {
       .finally(() => setCheckingAuth(false));
   }, []);
 
+  useEffect(() => {
+    function onExpired() {
+      setStoredToken(null);
+      setUser(null);
+    }
+    window.addEventListener("auth:expired", onExpired);
+    return () => window.removeEventListener("auth:expired", onExpired);
+  }, []);
+
   if (checkingAuth) {
     return (
       <div className="flex min-h-screen items-center justify-center">

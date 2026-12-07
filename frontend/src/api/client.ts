@@ -109,6 +109,15 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     data = { detail: text };
   }
   if (!resp.ok) {
+    if (
+      resp.status === 401 &&
+      token &&
+      !url.includes("/api/v1/auth/login") &&
+      !url.includes("/api/v1/auth/setup-admin")
+    ) {
+      setStoredToken(null);
+      window.dispatchEvent(new Event("auth:expired"));
+    }
     throw new Error(data.detail || data.message || `Request failed (${resp.status})`);
   }
   return data as T;
